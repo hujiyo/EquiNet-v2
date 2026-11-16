@@ -56,7 +56,7 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
           epochs=TrainingConfig.EPOCHS,
           learning_rate=None,
           device=None,
-          batch_size=TrainingConfig.BATCH_SIZE,
+          micro_batch_size=TrainingConfig.MICRO_BATCH_SIZE,
           batches_per_epoch=TrainingConfig.BATCHES_PER_EPOCH,
           feature_normalizer=None,
           run_dir=None):
@@ -71,7 +71,8 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
         epochs: 训练轮数
         learning_rate: 学习率（None时自动使用当前优化器默认值）
         device: 训练设备
-        batch_size: 批大小
+        micro_batch_size: 单次前向的微批大小（等效批 = 微批 × TrainingConfig.GRAD_ACCUM_STEPS，
+                          采样配额与动态权重都按等效批计）
         batches_per_epoch: 每轮批次数
         feature_normalizer: 特征归一化器实例
         run_dir: 本次训练的 run 目录（create_run_dir 创建）。所有训练产物
@@ -292,17 +293,22 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
         print(f'Epoch {epoch + 1}/{epochs} · step {start_step + 1}~'
               f'{start_step + batches_per_epoch} · LR: {lr_str} ({lr_status})')
 
+        # 等效批 = 微批 × 累积步数：一次参数更新消费的样本数。
+        # 采样配额、动态权重、loss 尺度全部按等效批计，与真大批等价。
+        accum = TrainingConfig.GRAD_ACCUM_STEPS
+        effective_batch = micro_batch_size * accum
+
         # 从预计算池中采样
         if use_temporal:
             epoch_inputs, epoch_targets, epoch_cum_returns = sample_temporal_from_pool(
                 temporal_sampler, train_stock_info,
                 pool_inputs, pool_targets, pool_returns, sample_key_map,
-                batch_size, batches_per_epoch
+                effective_batch, batches_per_epoch
             )
         else:
             epoch_inputs, epoch_targets, epoch_cum_returns = sample_from_pool(
                 pool_inputs, pool_targets, pool_returns, pos_indices, neg_indices,
-                batch_size, batches_per_epoch, train_rng
+                effective_batch, batches_per_epoch, train_rng
             )
 
         # 打印标签分布
@@ -313,12 +319,13 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
         total_count = len(epoch_targets)
         print(f'  标签分布: 上涨={count_positive}({count_positive/total_count:.1%}), 不涨={count_negative}({count_negative/total_count:.1%})')
 
-        # 转换为tensor
-        epoch_inputs_tensor = torch.tensor(epoch_inputs, dtype=torch.float32).to(device)
-        epoch_targets_tensor = torch.tensor(epoch_targets, dtype=torch.float32).to(device)
+        # 转换为tensor（留在 CPU：等效批大时整 epoch 上卡要数 GB 显存，
+        # 微批逐个搬运每次仅 MB 级）
+        epoch_inputs_tensor = torch.tensor(epoch_inputs, dtype=torch.float32)
+        epoch_targets_tensor = torch.tensor(epoch_targets, dtype=torch.float32)
 
-        # 计算实际可用的batch数量
-        actual_batches = len(epoch_inputs_tensor) // batch_size
+        # 计算实际可用的优化步数量（一步 = 一个等效批 = 微批 × 累积步数）
+        actual_batches = len(epoch_inputs_tensor) // effective_batch
         if actual_batches < batches_per_epoch:
             print(f'  ⚠ 警告：实际batch数({actual_batches}) < 期望batch数({batches_per_epoch})，将使用实际数量')
 
@@ -327,36 +334,48 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
             lr_now = lr_scheduler.step(global_step)
             global_step += 1
 
-            start_idx = step * batch_size
-            end_idx = (step + 1) * batch_size
+            start_idx = step * effective_batch
+            end_idx = (step + 1) * effective_batch
 
-            batch_inputs = epoch_inputs_tensor[start_idx:end_idx]
-            batch_targets = epoch_targets_tensor[start_idx:end_idx]
+            # 动态权重按等效批整块计算一次（配额制下比例恰为 25%），各微批共享
+            # ——与真大批同口径，而不是每个微批各自按自己的比例调
+            if hasattr(criterion, 'update_weights'):
+                criterion.update_weights(epoch_targets_tensor[start_idx:end_idx])
 
-            # 独立采样单日辅助 batch（与主序列 batch 无重叠约束，采样有放回）
+            # 独立采样单日辅助 batch（与主序列 batch 无重叠约束，采样有放回）；
+            # 每个优化步一份，挂在最后一个微批的损失上（VISReg 每步权重不随累积改变）
             aux_idx = aux_rng.integers(0, len(aux_pool_flat),
                                        size=RegularizationConfig.VISREG_AUX_BATCH_SIZE)
             aux_x = torch.from_numpy(aux_pool_flat[aux_idx]).float().to(device)
 
             aux_stats = {'visreg': 0.0, 'z_std': 0.0}
 
-            def _loss_fn():
-                output = model(batch_inputs)
-                if hasattr(criterion, 'update_weights'):
-                    criterion.update_weights(batch_targets)
-                loss = criterion(output.squeeze(-1), batch_targets)
+            def _micro_loss_fn(micro_idx):
+                # 用工厂函数按值捕获 micro_idx，避免闭包晚绑定
+                def fn():
+                    s = start_idx + micro_idx * micro_batch_size
+                    e = s + micro_batch_size
+                    mb_inputs = epoch_inputs_tensor[s:e].to(device, non_blocking=True)
+                    mb_targets = epoch_targets_tensor[s:e].to(device, non_blocking=True)
+                    output = model(mb_inputs)
+                    loss = criterion(output.squeeze(-1), mb_targets)
 
-                # 辅助分支只过 Embedding；fp32 计算保证 VISReg 的分位数稳定
-                z_aux = model.encode(aux_x).float()
-                loss_visreg = visreg_loss_fn(z_aux / RegularizationConfig.TARGET_STD)
-                loss = loss + RegularizationConfig.VISREG_MAIN_WEIGHT * loss_visreg
-                aux_stats['visreg'] = loss_visreg.item()
-                aux_stats['z_std'] = z_aux.std(dim=0).mean().item()
+                    if micro_idx == accum - 1:
+                        # 辅助分支只过 Embedding；fp32 计算保证 VISReg 的分位数稳定。
+                        # VISReg 每个优化步一份、不随累积缩水：training_step 会对整条
+                        # loss 除以累积数，这里先乘回 accum，除完后贡献恰为 λ·VISReg
+                        z_aux = model.encode(aux_x).float()
+                        loss_visreg = visreg_loss_fn(z_aux / RegularizationConfig.TARGET_STD)
+                        loss = loss + accum * RegularizationConfig.VISREG_MAIN_WEIGHT * loss_visreg
+                        aux_stats['visreg'] = loss_visreg.item()
+                        aux_stats['z_std'] = z_aux.std(dim=0).mean().item()
 
-                return loss, output
+                    return loss, output
+                return fn
 
-            loss_val, _ = training_step(model, optimizer, _loss_fn)
-            total_loss += loss_val * (end_idx - start_idx)
+            loss_val, _ = training_step(model, optimizer,
+                                        [_micro_loss_fn(i) for i in range(accum)])
+            total_loss += loss_val * effective_batch
             embed_grad_norm = torch.sqrt(sum(
                 p.grad.detach().pow(2).sum()
                 for p in embed_params if p.grad is not None))
@@ -375,7 +394,7 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
 
             # 进度显示
             progress = (step + 1) / actual_batches * 100
-            processed_samples = (step + 1) * batch_size
+            processed_samples = (step + 1) * effective_batch
             avg_loss = total_loss / processed_samples
             print(f'\r  训练进度: {progress:.1f}%, Loss: {avg_loss:.4f}, LR: {lr_now:.2e}', end='', flush=True)
 

@@ -1235,7 +1235,9 @@ def save_model_with_metadata(model_state_dict, top_return, top_threshold, auc,
         'train_params': {
             'epochs':           TrainingConfig.EPOCHS,
             'learning_rate':    TrainingConfig.get_base_lr(),
-            'batch_size':       TrainingConfig.BATCH_SIZE,
+            'micro_batch_size': TrainingConfig.MICRO_BATCH_SIZE,
+            'grad_accum_steps': TrainingConfig.GRAD_ACCUM_STEPS,
+            'effective_batch_size': TrainingConfig.get_effective_batch(),
                 'weight_decay':     TrainingConfig.get_base_wd(),
             'loss_type':        LossConfig.LOSS_TYPE,
             'pos_weight':       LossConfig.POS_WEIGHT,
@@ -1477,34 +1479,41 @@ def _get_amp_context(device):
     return contextlib.nullcontext()
 
 
-def training_step(model, optimizer, loss_fn):
+def training_step(model, optimizer, loss_fns):
     """
-    通用训练步，自动处理梯度裁剪和AMP混合精度。
+    通用训练步，自动处理梯度累积、梯度裁剪和AMP混合精度。
 
     统一封装前向-反向-更新流程：
-    zero_grad → loss_fn(AMP) → backward → clip → step
+    zero_grad → [每个微批: AMP前向 → loss/累积数 → backward] → clip → step
 
     Args:
         model: PyTorch模型
         optimizer: 优化器实例（AdamW）
-        loss_fn: 无参回调函数，返回 (loss_tensor, output_tensor)。
-                 调用方在闭包中封装具体的loss计算逻辑。
+        loss_fns: 无参回调**列表**，长度 = GRAD_ACCUM_STEPS，每个返回
+                 (loss_tensor, output_tensor)；各批样本拼接即为等效批。
+                 每个微批 loss 除以批数再反向，使总梯度等于等效批样本
+                 损失的均值（微批等大时与真大批严格等价）。
 
     Returns:
-        tuple: (loss_value, output) — loss_value为Python float，output为首次前向输出
+        tuple: (等效批平均loss值, 最后一个微批的output)
     """
     device = next(model.parameters()).device
     amp_ctx = _get_amp_context(device)
 
     optimizer.zero_grad()
-    with amp_ctx:
-        loss, output = loss_fn()
-    loss.backward()
+    total_loss = 0.0
+    output = None
+    n_accum = len(loss_fns)
+    for loss_fn in loss_fns:
+        with amp_ctx:
+            loss, output = loss_fn()
+        (loss / n_accum).backward()
+        total_loss += loss.item()
 
     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=TrainingConfig.GRADIENT_CLIP_NORM)
     optimizer.step()
 
-    return loss.item(), output
+    return total_loss / n_accum, output
 
 
 def create_optimizer_from_config_for_params(params, lr=None):

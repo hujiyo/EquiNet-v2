@@ -245,8 +245,12 @@ class RegularizationConfig:
 # ==================== 训练参数 ====================
 class TrainingConfig:
     """训练相关参数"""
-    # 训练批处理
-    BATCH_SIZE = 512                 # GPU每次并行训练的样本数（增加批大小）
+    # 训练批处理（梯度累积两件套）
+    # 等效批 = MICRO_BATCH_SIZE × GRAD_ACCUM_STEPS：一次参数更新消费的样本数，
+    # 批间梯度方向噪声随等效批增大而下降；MICRO_BATCH_SIZE 是单次前向的样本数，
+    # 受显存约束（4090 上单次 8192 峰值约 19GB），等效批超 8192 靠累积实现。
+    MICRO_BATCH_SIZE = 512           # 单次前向的样本数
+    GRAD_ACCUM_STEPS = 1             # 攒几个微批再做一次参数更新（1=不累积）
     BATCHES_PER_EPOCH = 60            # 每个测评周期内的参数更新步数
 
     # 基础训练参数
@@ -287,6 +291,15 @@ class TrainingConfig:
         return TrainingConfig.EPOCHS * TrainingConfig.BATCHES_PER_EPOCH
 
     @staticmethod
+    def get_effective_batch():
+        """等效批大小 = 微批 × 累积步数（一次参数更新消费的样本数）"""
+        if TrainingConfig.MICRO_BATCH_SIZE < 1 or TrainingConfig.GRAD_ACCUM_STEPS < 1:
+            raise ValueError(
+                f"MICRO_BATCH_SIZE 与 GRAD_ACCUM_STEPS 都必须 ≥ 1，当前 "
+                f"{TrainingConfig.MICRO_BATCH_SIZE} × {TrainingConfig.GRAD_ACCUM_STEPS}")
+        return TrainingConfig.MICRO_BATCH_SIZE * TrainingConfig.GRAD_ACCUM_STEPS
+
+    @staticmethod
     def validate_lr_schedule():
         """校验两段式学习率配置，配错时直接报错而不是悄悄跑偏"""
         cfg = TrainingConfig
@@ -321,6 +334,8 @@ class LossConfig:
     POS_WEIGHT = 4.0  # DynamicWeightedBCE 的正样本权重
 
     # Pairwise排序损失配置（LOSS_TYPE='pairwise_bce'时生效）
+    # ⚠ 梯度累积（GRAD_ACCUM_STEPS>1）下 Pairwise 的样本配对只在微批内进行，
+    # 不跨微批建对——与真大批不等价；dynamic_bce / balanced_bce 无此问题。
     PAIRWISE_WEIGHT = 0.5           # Pairwise损失权重系数（总损失 = BCE + PAIRWISE_WEIGHT * Pairwise）
     PAIRWISE_TOP_K = 0.10           # Top K%预测区域（构建pair的样本范围）
     PAIRWISE_POS_WEIGHT = 2.0       # 正负对的额外权重（放大排序梯度）
@@ -633,7 +648,8 @@ def print_config_summary():
     print(f"  总步数: {total_steps} ({TrainingConfig.EPOCHS} × {TrainingConfig.BATCHES_PER_EPOCH})")
     print(f"  学习率: {TrainingConfig.get_base_lr()}")
     print(f"  权重衰减: {TrainingConfig.get_base_wd()}")
-    print(f"  批处理大小: {TrainingConfig.BATCH_SIZE}")
+    print(f"  等效批大小: {TrainingConfig.get_effective_batch()} "
+          f"= 微批 {TrainingConfig.MICRO_BATCH_SIZE} × 累积 {TrainingConfig.GRAD_ACCUM_STEPS} 步")
     print(f"  每周期步数: {TrainingConfig.BATCHES_PER_EPOCH}")
     print(f"  优化器: AdamW")
     print(f"  混合精度(AMP): {'BF16' if TrainingConfig.USE_AMP else '关闭(FP32)'}")
