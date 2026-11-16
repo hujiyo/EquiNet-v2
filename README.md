@@ -134,7 +134,7 @@ python src/run.py --begin 2023-03-01          # 容错：2023-03-01 / 2023/03/01
 
 `--begin` 指定后评估区间变为 `[begin, 最新]`，忽略训练/验证/测试集划分——模型用 begin 之前的历史做上下文，首个预测日恰好落在 begin 当天（无数据泄漏）。区间过长时终端只显示首尾，完整逐日统计导出到所选模型所在的 run 目录 `out/<日期戳>/daily_stats_<时间戳>.json`（与该模型的 `<模型名>_classification.png` 同住一个 run 目录）。
 
-> **目录即模型**：每次训练在 `out/` 下创建独立 run 目录（`out/<日期戳>/`），该次训练的模型（`model_loss_*.pth` / `model_ic_*.pth`）、训练日志 CSV，以及后续评估产物（每日统计 JSON、分类可视化 PNG、看板 HTML）都集中在这个目录里。同一 run 的两个候选模型会成对出现在选择列表中，评估产物按模型命名，互不覆盖。
+> **目录即模型**：每次训练创建独立 run 目录 `out/<label>/`（label 由 `--label` 必填指定，重名拒绝启动），该次训练的模型（`model_loss_*.pth` / `model_ic_*.pth`）、训练日志 CSV、配置快照 `config_snapshot.json`、归档的 `normalizer.pkl` 与 `other/market_index.json`，以及后续评估产物（每日统计 JSON、分类可视化 PNG、看板 HTML）都集中在这个目录里。同一 run 的两个候选模型会成对出现在选择列表中，评估产物按模型命名，互不覆盖。
 
 > EquiNet专注模型训练体系，本身不提供实际可实际应用的回测、交易、成本控制等逻辑
 
@@ -202,9 +202,16 @@ ep29 - 第29轮
    ```
 4. **训练 & 选股**
    ```bash
-   python src/train.py
+   python src/train.py --label baseline    # label 必填：一次训练一个名字
    python src/run.py
    ```
+
+   run 目录即 `out/<label>/`（重名拒绝启动——同名实验要么换标签，要么删旧目录）。
+   有价值的 run 整体搬去自己的归档目录，无用的直接删。启动时间、种子、git 版本、
+   各配置类取值、极端行情过滤是否启用，全部记录在 run 目录的
+   `config_snapshot.json`；`normalizer.pkl` 与极端行情过滤的输入
+   `other/market_index.json` 各归档一份副本——画论文对比图与复现实验
+   只认 run 目录内的这些文件。
 
 ## 注意力可视化
 

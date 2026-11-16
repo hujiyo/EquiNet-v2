@@ -168,9 +168,10 @@ HTML_TEMPLATE = r'''<!DOCTYPE html>
 def find_latest_json(directory=DEFAULT_OUTPUT_DIR):
     """在 directory 的各 run 目录下找最新的 daily_stats_*.json。
 
-    目录即模型：daily_stats 只会出现在 out/<日期戳>/ 里，扫一层子目录即可。
+    目录即模型：daily_stats 只会出现在 run 目录
+    （out/<label>/seed<N>/<日期戳>/）里，递归扫描即可。
     """
-    files = glob.glob(os.path.join(directory, '*', 'daily_stats_*.json'))
+    files = glob.glob(os.path.join(directory, '**', 'daily_stats_*.json'), recursive=True)
     if not files:
         return None
     return max(files, key=os.path.getmtime)

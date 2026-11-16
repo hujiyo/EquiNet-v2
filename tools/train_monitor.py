@@ -319,19 +319,20 @@ def resolve_log(explicit, runs_dir):
 def find_step_csv(out_dir, log_path):
     """给日志配出对应的 step_metrics.csv。
 
-    日志名与 out 目录名的时间戳相差几秒（两边各自取当前时间），所以按
-    “时间戳最接近”匹配，10 分钟内才算同一次运行。日志名里没有时间戳时
-    才退回最新文件；有时间戳但对不上就返回 None —— 宁可让逐步损失用日志
-    里的逐批损失重建，也不能把别的运行的曲线当成这一次的。
+    run 目录名是时间戳时按"时间戳最接近"匹配（日志名与目录名的时间戳相差
+    几秒，两边各自取当前时间），10 分钟内才算同一次运行；目录名是消融标签
+    （非时间戳）时退回按文件修改时间贴近度匹配。都对不上就返回 None ——
+    宁可让逐步损失用日志里的逐批损失重建，也不能把别的运行的曲线当成这一次的。
     """
     if not out_dir or not os.path.isdir(out_dir):
         return None
     cands = []
-    for p in glob.glob(os.path.join(out_dir, '*', 'step_metrics.csv')):
+    for p in glob.glob(os.path.join(out_dir, '**', 'step_metrics.csv'), recursive=True):
         try:
             mtime = os.stat(p).st_mtime
         except OSError:
             continue
+        # run 目录名仍是时间戳（out/<label>/seed<N>/<YYYY-MM-DD_HHMMSS>/ 的最后一层）
         run_ts = _parse_ts(os.path.basename(os.path.dirname(p)), '%Y-%m-%d_%H%M%S')
         cands.append((mtime, run_ts, p))
     if not cands:
@@ -340,7 +341,18 @@ def find_step_csv(out_dir, log_path):
     if ts is not None:
         close = [(abs(rt - ts), p) for _, rt, p in cands if rt is not None]
         close = [(d, p) for d, p in close if d <= 600]
-        return min(close)[1] if close else None
+        if close:
+            return min(close)[1]
+        # run 目录名不是时间戳（消融的 label 目录，如 out/baseline/）时，
+        # 退回按文件修改时间贴近度匹配：日志和 step_metrics.csv 都写在 run
+        # 结束时刻附近，10 分钟内才算同一次运行——认不出就近乎认不出，
+        # 绝不把别的运行的曲线当成这一次的。
+        try:
+            log_mtime = os.stat(log_path).st_mtime
+        except OSError:
+            return None
+        close_m = [(abs(mt - log_mtime), p) for mt, _, p in cands if abs(mt - log_mtime) <= 600]
+        return min(close_m)[1] if close_m else None
     return max(cands)[2]
 
 
@@ -1432,7 +1444,7 @@ def resolve_steps_path(path):
     if not path:
         return None
     if os.path.isdir(path):
-        hits = sorted(glob.glob(os.path.join(path, "*", "step_metrics.csv")),
+        hits = sorted(glob.glob(os.path.join(path, "**", "step_metrics.csv"), recursive=True),
                       key=os.path.getmtime)
         return hits[-1] if hits else None
     return path

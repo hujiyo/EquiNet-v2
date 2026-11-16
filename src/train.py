@@ -11,11 +11,13 @@ EquiNet 模型训练脚本
 - 训练结束后用最佳模型在测试集上做最终评估
 '''
 
-import os, torch, numpy as np
+import os, sys, torch, numpy as np
 import math
 import copy
 import random
 import csv
+import argparse
+import shutil
 from datetime import datetime
 from config import (TrainingConfig,DataConfig,DeviceConfig,print_config_summary,LossConfig,RegularizationConfig)
 
@@ -47,6 +49,7 @@ from training_utils import (
     training_step,
     create_eval_criterion,
     create_run_dir,
+    save_config_snapshot,
 )
 
 def train(model, train_stock_info, val_stock_info, test_stock_info,
@@ -776,6 +779,18 @@ def _run_selfcheck_before_training():
 
 
 if __name__ == "__main__":
+    # 消融实验参数：label 必填（一次训练一个名字），种子与其它配置同地位只进快照
+    parser = argparse.ArgumentParser(description="EquiNet 训练")
+    parser.add_argument('--label', required=True,
+                        help='本次训练的名字（如 baseline / no_visreg），'
+                             'run 目录即 out/<label>/；重名拒绝启动')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='随机种子（默认用 DataConfig.RANDOM_SEED）；'
+                             '与其他配置同地位，只记录在 config_snapshot.json，不影响目录')
+    args = parser.parse_args()
+    if args.seed is not None:
+        DataConfig.RANDOM_SEED = args.seed
+
     # 打印配置摘要
     print_config_summary()
 
@@ -783,8 +798,28 @@ if __name__ == "__main__":
     device = DeviceConfig.get_device()
 
     # 创建本次训练的 run 目录（目录即模型：本次 run 的所有产物都落在里面）
-    run_dir = create_run_dir(DataConfig.OUTPUT_DIR)
+    try:
+        run_dir = create_run_dir(DataConfig.OUTPUT_DIR, label=args.label)
+    except FileExistsError as e:
+        print(f"[拒绝启动] {e}")
+        sys.exit(1)
     print(f"  本次训练 run 目录: {run_dir}")
+
+    # 配置快照随 run 落盘：种子与其余配置同地位，论文复现与消融分组只认这份 JSON
+    # 极端行情过滤的输入（out/market_index.json）是训练的实际输入之一，且会被
+    # market_index.py 重新生成覆盖：run 目录的 other/ 里留一份当时用的版本。
+    market_index_used = os.path.exists(DataConfig.MARKET_BREADTH_PATH)
+    snapshot_path = save_config_snapshot(
+        run_dir, label=args.label, seed=DataConfig.RANDOM_SEED,
+        extra={'market_index_used': market_index_used})
+    print(f"  配置快照已保存: {os.path.relpath(snapshot_path, DataConfig.OUTPUT_DIR)}")
+    other_dir = os.path.join(run_dir, 'other')
+    os.makedirs(other_dir, exist_ok=True)
+    if market_index_used:
+        shutil.copy2(DataConfig.MARKET_BREADTH_PATH, os.path.join(other_dir, 'market_index.json'))
+        print("  极端行情过滤: 启用（输入已归档到 other/market_index.json）")
+    else:
+        print("  极端行情过滤: 未启用（market_index.json 不存在，样本整体剔除自动跳过）")
 
     # ========== 特征归一化器配置 ==========
     print("\n" + "="*60)
@@ -795,6 +830,10 @@ if __name__ == "__main__":
 
     if os.path.exists(DataConfig.NORMALIZER_PATH):
         feature_normalizer = FeatureNormalizer.load(DataConfig.NORMALIZER_PATH)
+        # 归一化器随 run 归档：src/normalizer.pkl 是共享单文件，重新拟合会
+        # 覆盖旧文件；每个 run 留一份副本，旧 run 的输入分布才可复现。
+        shutil.copy2(DataConfig.NORMALIZER_PATH, os.path.join(run_dir, 'normalizer.pkl'))
+        print(f"  归一化器副本已随 run 归档")
     else:
         print(f"\n⚠ 归一化器文件不存在: {DataConfig.NORMALIZER_PATH}")
         print("请先运行以下命令创建归一化器：")

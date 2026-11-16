@@ -14,6 +14,8 @@
 
 import os,torch,torch.nn as nn,numpy as np,math
 import contextlib
+import json
+import subprocess
 from datetime import datetime
 import torch.nn.functional as F
 from sklearn.metrics import roc_auc_score
@@ -1087,29 +1089,104 @@ def _calculate_max_drawdown(daily_portfolio_values):
 
 
 
-def create_run_dir(output_dir):
+def create_run_dir(output_dir, label):
     """
-    在 output_dir 下为本次训练 run 创建独立目录（run 目录）。
+    创建本次训练的 run 目录：out/<label>/，一次训练一个名字。
 
     目录即模型：一个 run 目录容纳该次训练的全部产物
     （model_loss_*.pth / model_realistic_*.pth / epoch_returns_*.csv），
     后续评估产物（daily_stats JSON、分类可视化等）也落回所选模型所在的
     run 目录——产物跟着模型走，永不互串。
 
-    目录名取当前时间戳（YYYY-MM-DD_HHMMSS）；同一秒内重复训练时
-    自动追加 _2、_3 后缀，绝不覆盖旧 run。
+    label 必填且有价值的语义由使用者负责：有价值的 run 整体搬去归档目录，
+    无用的直接删掉。目录已存在（标签重复）就拒绝——同名 run 一律不开第二次，
+    绝不覆盖。启动时间等元数据记录在 config_snapshot.json，不进目录名。
 
     Returns:
         新创建的 run 目录绝对路径。
+
+    Raises:
+        FileExistsError: 同名 run 目录已存在。
     """
-    tag = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-    run_dir = os.path.join(output_dir, tag)
-    suffix = 2
-    while os.path.exists(run_dir):
-        run_dir = os.path.join(output_dir, f"{tag}_{suffix}")
-        suffix += 1
+    run_dir = os.path.join(output_dir, str(label))
+    if os.path.exists(run_dir):
+        raise FileExistsError(f"run 目录已存在: {run_dir} —— 换个 --label，或确认无用后删除旧目录")
     os.makedirs(run_dir)
     return run_dir
+
+
+def _git_info(project_root):
+    """
+    返回 {'commit': ..., 'dirty': bool/None}。
+
+    优先读 .git（本地开发目录）；部署副本不带 .git，退回读包根下
+    部署时写入的 git_commit.txt；两者都没有就记 unknown——
+    消融实验的每个 run 必须能追溯到代码版本，但追溯不到也要如实记录，
+    不能编一个值。
+    """
+    try:
+        r = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=project_root,
+            capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            commit = r.stdout.strip()
+            st = subprocess.run(
+                ['git', 'status', '--porcelain', '--untracked-files=no'],
+                cwd=project_root, capture_output=True, text=True, timeout=10)
+            dirty = bool(st.stdout.strip()) if st.returncode == 0 else None
+            return {'commit': commit, 'dirty': dirty}
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    fallback = os.path.join(project_root, 'git_commit.txt')
+    if os.path.isfile(fallback):
+        commit = open(fallback, encoding='utf-8').read().strip()
+        return {'commit': commit, 'dirty': None} if commit else {'commit': 'unknown', 'dirty': None}
+    return {'commit': 'unknown', 'dirty': None}
+
+
+def save_config_snapshot(run_dir, label=None, seed=None, extra=None):
+    """
+    把本次训练的完整配置快照写进 run 目录（config_snapshot.json）。
+
+    消融实验的依据：论文复现/画对比图时，靠这份快照知道每个 run 用了
+    什么配置（含实验组名 label、随机种子、代码版本），不需要翻日志文本。
+    配置类里不可 JSON 化的值（函数、对象）转成字符串保留，不静默丢弃。
+    extra：训练侧的运行时状态（如极端行情过滤是否实际启用），并入顶层。
+    """
+    from config import (DataConfig, ModelConfig, RegularizationConfig,
+                        TrainingConfig, LossConfig, DeviceConfig)
+
+    def _to_jsonable(v):
+        if isinstance(v, (int, float, str, bool)) or v is None:
+            return v
+        if isinstance(v, (list, tuple)):
+            return [_to_jsonable(x) for x in v]
+        if isinstance(v, dict):
+            return {str(k): _to_jsonable(x) for k, x in v.items()}
+        return str(v)
+
+    def _class_dict(cls):
+        return {k: _to_jsonable(v) for k, v in vars(cls).items()
+                if not k.startswith('_') and not callable(v)
+                and not isinstance(v, (staticmethod, classmethod, property))}
+
+    snapshot = {
+        'label': label,
+        'seed': seed if seed is not None else DataConfig.RANDOM_SEED,
+        'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'git': _git_info(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        'config': {
+            cls.__name__: _class_dict(cls) for cls in
+            (DataConfig, ModelConfig, RegularizationConfig, TrainingConfig,
+             LossConfig, DeviceConfig)
+        },
+    }
+    if extra:
+        snapshot.update(extra)
+    path = os.path.join(run_dir, 'config_snapshot.json')
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(snapshot, f, ensure_ascii=False, indent=2)
+    return path
 
 
 def save_model_with_metadata(model_state_dict, top_return, top_threshold, auc,
