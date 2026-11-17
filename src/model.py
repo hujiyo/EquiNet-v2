@@ -307,6 +307,29 @@ class StockTransformer(nn.Module):
 
 # ==================== 工厂函数 ====================
 
+def calibrate_embedding_scale(model) -> None:
+    """
+    构建时校准 FFN-Embedding 的初始输出尺度到 RegularizationConfig.TARGET_STD。
+
+    机制：embed_proj 与 embed_mlp 三层 Linear 都是 PyTorch 默认 kaiming_uniform_(a=√5)
+    初始化，每层把信号 std 缩为 1/√3 ≈ 0.577 倍，中间小信号区间的 GELU 近似
+    z·Φ(0) ≈ 0.5z 再砍一半，复合输出 std ≈ 0.577³×0.5 ≈ 0.1 —— 只有 TARGET_STD
+    的一半。若不校准，VISReg 尺度项要用前 ~20 轮把尺度从 0.1 指数爬回 0.2
+    （τ≈9 轮），选模窗口内表示正则只在做尺度追赶，形状项作用于一份被低估
+    尺度的表征；且位置编码（已按 TARGET_STD 校准）初始比内容信号响一倍。
+
+    做法：固定种子取一批标准正态输入实测复合输出 std，对 embed_mlp 最后一层
+    Linear 等比缩放（该层无 bias、GELU 在其之前，缩放严格作用于输出）——
+    与位置编码的初始化校准同机制，使「初始尺度 = TARGET_STD」契约在构建时成立。
+    """
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randn(65536, model.embed_proj.in_features, generator=gen)
+    with torch.no_grad():
+        std = model.encode(x).std(dim=0, unbiased=False).mean()
+        factor = (RegularizationConfig.TARGET_STD / std).item()
+        model.embed_mlp[-1].weight.mul_(factor)
+
+
 def create_model(input_dim=ModelConfig.INPUT_DIM, d_model=ModelConfig.D_MODEL,
                  nhead=ModelConfig.NHEAD, num_layers=ModelConfig.NUM_LAYERS,
                  output_dim=ModelConfig.OUTPUT_DIM, seq_len=DataConfig.CONTEXT_LENGTH,
@@ -343,6 +366,9 @@ def create_model(input_dim=ModelConfig.INPUT_DIM, d_model=ModelConfig.D_MODEL,
     # sigmoid(logit(prior)) = prior, 先验≈0.25 → bias = log(0.25/0.75) ≈ -1.1
     prior = 0.25
     model.output_projection.bias.data.fill_(math.log(prior / (1.0 - prior)))
+
+    # FFN-Embedding 输出尺度校准：使初始逐维 std = TARGET_STD，与位置编码一致
+    calibrate_embedding_scale(model)
 
     # 打印模型信息
     total_params = sum(p.numel() for p in model.parameters())

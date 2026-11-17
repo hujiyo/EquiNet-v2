@@ -245,13 +245,11 @@ class RegularizationConfig:
 # ==================== 训练参数 ====================
 class TrainingConfig:
     """训练相关参数"""
-    # 训练批处理（梯度累积两件套）
-    # 等效批 = MICRO_BATCH_SIZE × GRAD_ACCUM_STEPS：一次参数更新消费的样本数，
-    # 批间梯度方向噪声随等效批增大而下降；MICRO_BATCH_SIZE 是单次前向的样本数，
-    # 受显存约束（4090 上单次 8192 峰值约 19GB），等效批超 8192 靠累积实现。
+    # 等效训练批大小 = MICRO_BATCH_SIZE × GRAD_ACCUM_STEPS：一次参数更新消费的样本数，
+    # 批间梯度方向噪声随等效批增大而下降；MICRO_BATCH_SIZE 是单次前向的样本数，受显存约束（4090 上单次 8192 峰值约 19GB）
     MICRO_BATCH_SIZE = 512           # 单次前向的样本数
-    GRAD_ACCUM_STEPS = 1             # 攒几个微批再做一次参数更新（1=不累积）
-    BATCHES_PER_EPOCH = 60            # 每个测评周期内的参数更新步数
+    GRAD_ACCUM_STEPS = 16             # 攒几个微批再做一次参数更新（1=不累积）
+    BATCHES_PER_EPOCH = 20            # 每个测评周期内的参数更新步数
 
     # 基础训练参数
     EPOCHS = 60                     # 测评周期数（每个周期结束做一次验证集评估与选模）
@@ -265,7 +263,7 @@ class TrainingConfig:
     LR_WARMUP_STEPS = BATCHES_PER_EPOCH*2    # 预热步数
     LR_PEAK = 1e-4                           # 最大学习率（同时是优化器的基准学习率）
     LR_DECAY_STEPS = BATCHES_PER_EPOCH*58    # 退火步数
-    LR_FINAL = 5e-6                          # 最终学习率（退火终点）
+    LR_FINAL = 1e-6                          # 最终学习率（退火终点）
     LR_DECAY_SHAPE = 'cosine'                # 退火曲线：'cosine'（余弦）或 'linear'（线性）
 
     # 自动混合精度（AMP）
