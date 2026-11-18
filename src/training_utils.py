@@ -4,7 +4,8 @@
 提供训练相关的工具类和函数，供其他训练脚本导入使用：
 - StepLRScheduler: 两段式学习率调度器（预热 + 退火，按步更新）
 - GradientMonitor: 梯度监控器
-- DynamicWeightedBCE: 动态加权BCE损失函数
+- BalancedBCE: 按类别频率反比加权的BCE（正负各占一半损失质量）
+- PairwiseWeightedBCE: BalancedBCE + Top-K%区域排序损失
 - EarlyStopping: 早停机制
 - evaluate_model: 模型评估函数
 - save_model_with_metadata: 带元数据的模型保存
@@ -168,109 +169,20 @@ def create_eval_criterion(eval_targets):
         eval_targets: 评估集标签序列（标量/数组均可，内部统一转 np.array）
 
     Returns:
-        配好权重的损失函数实例：
-        - dynamic_bce / pairwise_bce → DynamicWeightedBCE
-        - balanced_bce → BalancedBCE
+        配好权重的损失函数实例（balanced_bce / pairwise_bce 都是 BalancedBCE：
+        Pairwise 的排序项只用于训练，评估口径仍是纯 BCE）
 
     Raises:
         ValueError: 当 LossConfig.LOSS_TYPE 不在已知分支中
     """
     targets_arr = np.asarray(eval_targets)
-    if LossConfig.LOSS_TYPE.lower() == 'dynamic_bce':
-        criterion = DynamicWeightedBCE(pos_weight=LossConfig.POS_WEIGHT, reduction='mean')
-        pos_count = int(np.sum(targets_arr >= 0.5))
-        neg_count = int(np.sum(targets_arr < 0.5))
-        if pos_count > 0 and neg_count > 0:
-            neg_w = LossConfig.POS_WEIGHT * (pos_count / neg_count)
-        elif pos_count == 0:
-            neg_w = float(LossConfig.POS_WEIGHT)
-        else:
-            neg_w = 0.1
-        criterion.weight_0_0.fill_(neg_w)
-        return criterion
-    if LossConfig.LOSS_TYPE.lower() == 'balanced_bce':
+    if LossConfig.LOSS_TYPE.lower() in ('balanced_bce', 'pairwise_bce'):
         criterion = BalancedBCE(reduction='mean')
         criterion.update_weights(targets_arr)
         return criterion
-    if LossConfig.LOSS_TYPE.lower() == 'pairwise_bce':
-        # Pairwise 仅用于训练；评估口径与 train.py 旧版一致：纯 DynamicWeightedBCE
-        # 按正负比例填 neg_weight。
-        criterion = DynamicWeightedBCE(pos_weight=LossConfig.POS_WEIGHT, reduction='mean')
-        pos_count = int(np.sum(targets_arr >= 0.5))
-        neg_count = int(np.sum(targets_arr < 0.5))
-        if pos_count > 0 and neg_count > 0:
-            neg_w = LossConfig.POS_WEIGHT * (pos_count / neg_count)
-        elif pos_count == 0:
-            neg_w = float(LossConfig.POS_WEIGHT)
-        else:
-            neg_w = 0.1
-        criterion.weight_0_0.fill_(neg_w)
-        return criterion
     raise ValueError(
         f"未知 LOSS_TYPE: {LossConfig.LOSS_TYPE} "
-        "(支持: dynamic_bce / pairwise_bce / balanced_bce)")
-
-
-class DynamicWeightedBCE(nn.Module):
-    """
-    动态加权BCE损失函数：按标签桶分配权重
-    - 标签1.0固定权重4.0
-    - 标签0.6/0.3/0.0按样本数量动态分配权重（样本少=权重高）
-    """
-    def __init__(self, pos_weight=4.0, reduction='mean'):
-        super(DynamicWeightedBCE, self).__init__()
-        self.reduction = reduction
-        
-        self.register_buffer('pos_weight', torch.tensor(pos_weight))
-        
-        self.register_buffer('weight_0_6', torch.tensor(1.0))
-        self.register_buffer('weight_0_3', torch.tensor(1.0))
-        self.register_buffer('weight_0_0', torch.tensor(1.0))
-        
-    def update_weights(self, targets):
-        """
-        二分类动态权重：根据正负样本比例动态调整
-        targets: [batch_size] 标签 (1.0/0.0)
-        """
-        if isinstance(targets, torch.Tensor):
-            targets = targets.float().cpu().numpy()
-        
-        count_positive = np.sum(targets >= 0.5)
-        count_negative = np.sum(targets < 0.5)
-        
-        if count_positive > 0 and count_negative > 0:
-            neg_weight = float(self.pos_weight) * (count_positive / count_negative)
-            self.weight_0_0.fill_(neg_weight)
-        elif count_positive == 0:
-            self.weight_0_0.fill_(float(self.pos_weight))
-        else:
-            self.weight_0_0.fill_(0.1)
-        
-    def forward(self, inputs, targets):
-        """
-        inputs: [batch_size, 1] 模型输出的logits
-        targets: [batch_size] 真实标签 (1.0/0.0)
-        """
-        if inputs.dim() == 2 and inputs.size(1) == 1:
-            inputs = inputs.squeeze(-1)
-
-        inputs_fp32 = inputs.float()
-        targets_fp32 = targets.float()
-
-        loss = F.binary_cross_entropy_with_logits(inputs_fp32, targets_fp32, reduction='none')
-        
-        pos_weight = self.pos_weight.to(dtype=loss.dtype, device=loss.device)
-        neg_weight = self.weight_0_0.to(dtype=loss.dtype, device=loss.device)
-
-        weights = torch.where(targets_fp32 >= 0.5, pos_weight, neg_weight)
-        loss = loss * weights
-
-        if self.reduction == 'mean':
-            return loss.mean()
-        elif self.reduction == 'sum':
-            return loss.sum()
-        else:
-            return loss
+        "(支持: balanced_bce / pairwise_bce)")
 
 
 class BalancedBCE(nn.Module):
@@ -314,23 +226,22 @@ class BalancedBCE(nn.Module):
             return loss.sum()
         return loss
 
-class PairwiseWeightedBCE(DynamicWeightedBCE):
+class PairwiseWeightedBCE(BalancedBCE):
     """
-    动态加权BCE + Top-K%区域Pairwise排序损失
+    平衡加权BCE + Top-K%区域Pairwise排序损失
 
-    继承DynamicWeightedBCE的动态加权机制，额外在模型预测的Top K%区域内
-    构建正负对，使用RankNet风格的排序损失锐化排序边界。
+    继承BalancedBCE的类别反比加权（正负各占一半损失质量），额外在模型预测的
+    Top K%区域内构建正负对，使用RankNet风格的排序损失锐化排序边界。
 
     训练前warmup_epochs轮仅使用BCE，之后渐进引入Pairwise分量。
-    接口与DynamicWeightedBCE完全一致（update_weights/forward），
-    仅新增set_epoch用于控制warmup。
+    接口与BalancedBCE一致（update_weights/forward），仅新增set_epoch用于控制warmup。
     """
 
-    def __init__(self, pos_weight=4.0, reduction='mean',
+    def __init__(self, reduction='mean',
                  pairwise_weight=0.5, pairwise_top_k=0.10,
                  pairwise_pos_weight=2.0, warmup_epochs=8,
                  sigma=1.0, num_neg=2):
-        super().__init__(pos_weight=pos_weight, reduction=reduction)
+        super().__init__(reduction=reduction)
 
         # Pairwise参数
         self.pairwise_weight = pairwise_weight
@@ -1240,7 +1151,6 @@ def save_model_with_metadata(model_state_dict, top_return, top_threshold, auc,
             'effective_batch_size': TrainingConfig.get_effective_batch(),
                 'weight_decay':     TrainingConfig.get_base_wd(),
             'loss_type':        LossConfig.LOSS_TYPE,
-            'pos_weight':       LossConfig.POS_WEIGHT,
             'embed_lr_ratio':   RegularizationConfig.EMBED_LR_RATIO,
             'lr_start':         float(TrainingConfig.LR_START),
             'lr_peak':          float(TrainingConfig.LR_PEAK),

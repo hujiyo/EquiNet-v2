@@ -326,14 +326,12 @@ class TrainingConfig:
 
 class LossConfig:
     """损失函数相关配置"""
-    # 'dynamic_bce':批权重动态平衡 | 'pairwise_bce':BCE+Pairwise排序 | 'balanced_bce':正负各半损失量纲不变
-    LOSS_TYPE = 'dynamic_bce'
-
-    POS_WEIGHT = 4.0  # DynamicWeightedBCE 的正样本权重
+    # 'balanced_bce':正负各占一半损失、量纲与标准BCE一致 | 'pairwise_bce':平衡BCE+Pairwise排序
+    LOSS_TYPE = 'balanced_bce'
 
     # Pairwise排序损失配置（LOSS_TYPE='pairwise_bce'时生效）
     # ⚠ 梯度累积（GRAD_ACCUM_STEPS>1）下 Pairwise 的样本配对只在微批内进行，
-    # 不跨微批建对——与真大批不等价；dynamic_bce / balanced_bce 无此问题。
+    # 不跨微批建对——与真大批不等价
     PAIRWISE_WEIGHT = 0.5           # Pairwise损失权重系数（总损失 = BCE + PAIRWISE_WEIGHT * Pairwise）
     PAIRWISE_TOP_K = 0.10           # Top K%预测区域（构建pair的样本范围）
     PAIRWISE_POS_WEIGHT = 2.0       # 正负对的额外权重（放大排序梯度）

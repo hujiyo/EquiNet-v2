@@ -5,7 +5,7 @@ EquiNet 模型训练脚本
 - 单阶段端到端训练：FFN-Embedding 与 Transformer 主干一起优化，不冻结、不加载预训练权重
 - VISReg 作为 Embedding 的几何正则：每个 step 独立采样单日 K 线，额外计算
   尺度/形状/中心化三项损失，只约束表征分布，不参与任务判决
-- 使用 DynamicWeightedBCE / PairwiseWeightedBCE / BalancedBCE 损失函数
+- 使用 BalancedBCE / PairwiseWeightedBCE 损失函数
 - 学习率调度：预热 + 退火，按优化步更新（见 TrainingConfig.LR_*）
 - 训练时在验证集上评估，按验证集 loss 和逐日 IC 选择最佳模型
 - 训练结束后用最佳模型在测试集上做最终评估
@@ -39,7 +39,6 @@ from training_utils import (
     StepLRScheduler,
     evaluate_model,
     save_model_with_metadata,
-    DynamicWeightedBCE,
     PairwiseWeightedBCE,
     BalancedBCE,
     EarlyStopping,
@@ -156,10 +155,9 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
 
     # 损失函数选择
     if LossConfig.LOSS_TYPE.lower() == 'pairwise_bce':
-        print(f"损失函数: PairwiseWeightedBCE (BCE权重{LossConfig.POS_WEIGHT}, Pairwise权重{LossConfig.PAIRWISE_WEIGHT}, Top{LossConfig.PAIRWISE_TOP_K*100:.0f}%)")
+        print(f"损失函数: PairwiseWeightedBCE (Pairwise权重{LossConfig.PAIRWISE_WEIGHT}, Top{LossConfig.PAIRWISE_TOP_K*100:.0f}%)")
         print(f"  Pairwise: Top{LossConfig.PAIRWISE_TOP_K*100:.0f}%区域, {LossConfig.PAIRWISE_NUM_NEG}个负样本/正样本, warmup {LossConfig.PAIRWISE_WARMUP_EPOCHS}轮")
         criterion = PairwiseWeightedBCE(
-            pos_weight=LossConfig.POS_WEIGHT,
             reduction='mean',
             pairwise_weight=LossConfig.PAIRWISE_WEIGHT,
             pairwise_top_k=LossConfig.PAIRWISE_TOP_K,
@@ -168,31 +166,21 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
             sigma=LossConfig.PAIRWISE_SIGMA,
             num_neg=LossConfig.PAIRWISE_NUM_NEG
         )
-    elif LossConfig.LOSS_TYPE.lower() == 'dynamic_bce':
-        print("损失函数: DynamicWeightedBCE (正样本权重4.0，负样本动态调整)")
-        criterion = DynamicWeightedBCE(pos_weight=LossConfig.POS_WEIGHT, reduction='mean')
     elif LossConfig.LOSS_TYPE.lower() == 'balanced_bce':
         print("损失函数: BalancedBCE (正负各占一半损失，量纲与标准BCE一致)")
         criterion = BalancedBCE(reduction='mean')
     else:
-        raise ValueError(f"未知 LOSS_TYPE: {LossConfig.LOSS_TYPE} (支持: dynamic_bce / pairwise_bce / balanced_bce)")
+        raise ValueError(f"未知 LOSS_TYPE: {LossConfig.LOSS_TYPE} (支持: balanced_bce / pairwise_bce)")
 
-    # 评估损失走统一入口 create_eval_criterion：pairwise_bce 路径下评估仍用纯 BCE，
-    # 与 train.py 旧版本行为一致；dynamic_bce / balanced_bce 路径下按正负比例填权重。
+    # 评估损失走统一入口 create_eval_criterion：pairwise_bce 路径下排序项只用于训练，
+    # 评估仍按该评估集的正负比例填权的纯 BCE。
     eval_criterion = create_eval_criterion(eval_targets)
 
     eval_set_name = "验证集" if has_val else "测试集"
-    if isinstance(eval_criterion, DynamicWeightedBCE):
-        val_targets = np.array(eval_targets)
-        val_pos_count = int(np.sum(val_targets >= 0.5))
-        val_neg_count = int(np.sum(val_targets < 0.5))
-        val_neg_weight = eval_criterion.weight_0_0.item()
-        print(f"{eval_set_name}权重: 正样本={LossConfig.POS_WEIGHT}, 负样本={val_neg_weight:.4f} (正负比例={val_pos_count}:{val_neg_count})")
-    elif isinstance(eval_criterion, BalancedBCE):
-        eval_targets_arr = np.array(eval_targets)
-        pos_count = int(np.sum(eval_targets_arr >= 0.5))
-        neg_count = int(np.sum(eval_targets_arr < 0.5))
-        print(f"{eval_set_name}BalancedBCE权重: 正样本={eval_criterion.pos_weight.item():.4f}, 负样本={eval_criterion.neg_weight.item():.4f} (正{pos_count}:负{neg_count})")
+    eval_targets_arr = np.array(eval_targets)
+    eval_pos_count = int(np.sum(eval_targets_arr >= 0.5))
+    eval_neg_count = int(np.sum(eval_targets_arr < 0.5))
+    print(f"{eval_set_name}BalancedBCE权重: 正样本={eval_criterion.pos_weight.item():.4f}, 负样本={eval_criterion.neg_weight.item():.4f} (正{eval_pos_count}:负{eval_neg_count})")
 
     # 按loss保存的最佳模型（预热结束后即生效）
     #
