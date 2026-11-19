@@ -330,13 +330,16 @@ def calibrate_embedding_scale(model) -> None:
         model.embed_mlp[-1].weight.mul_(factor)
 
 
-def create_model(input_dim=ModelConfig.INPUT_DIM, d_model=ModelConfig.D_MODEL,
+def create_model(input_dim=None, d_model=ModelConfig.D_MODEL,
                  nhead=ModelConfig.NHEAD, num_layers=ModelConfig.NUM_LAYERS,
                  output_dim=ModelConfig.OUTPUT_DIM, seq_len=DataConfig.CONTEXT_LENGTH,
                  model_arch=None):
     """
     Args:
-        参数均为可选，如果不提供则使用 ModelConfig 中的默认值
+        参数均为可选，不提供时用 ModelConfig 里的默认值。
+        **input_dim 要在这里取默认值、不能写成函数默认参数**：函数默认参数在模块导入
+        那一刻就求值，训练入口在解析 --features 之后才改 ModelConfig.INPUT_DIM 时，
+        写死的默认值会让模型按旧维度建、数据按新维度喂（mat1 23040x5 × 19x128）。
         model_arch: 可选的元数据字典（来自 .pth 内的 'model_arch' 键），
                     若提供则优先使用其中的参数覆盖默认值，
                     用于 run.py 自动重建与训练时架构一致的模型
@@ -344,6 +347,8 @@ def create_model(input_dim=ModelConfig.INPUT_DIM, d_model=ModelConfig.D_MODEL,
     Returns:
         model: StockTransformer 模型实例
     """
+    if input_dim is None:
+        input_dim = ModelConfig.INPUT_DIM
     if model_arch is not None:
         input_dim  = model_arch.get('input_dim',  input_dim)
         d_model    = model_arch.get('d_model',    d_model)

@@ -86,12 +86,6 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
     print("="*60)
     print("="*60 + "\n")
 
-    # 设置随机种子
-    torch.manual_seed(DataConfig.RANDOM_SEED)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed(DataConfig.RANDOM_SEED)
-        torch.cuda.manual_seed_all(DataConfig.RANDOM_SEED)
-
     # 解析学习率（None时自动使用当前优化器的默认值）
     if learning_rate is None:
         learning_rate = TrainingConfig.get_base_lr()
@@ -797,6 +791,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.seed is not None:
         DataConfig.RANDOM_SEED = args.seed
+
+    # 播种必须早于一切消耗随机数的地方。模型初始化走的是全局 RNG，
+    # 只要播种发生在 create_model 之后，同一条命令跑两次就会拿到两份不同的初始权重 ——
+    # 「同种子对照」也就名存实亡。这里在数据加载与 create_model 之前定种子。
+    torch.manual_seed(DataConfig.RANDOM_SEED)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(DataConfig.RANDOM_SEED)
+        torch.cuda.manual_seed_all(DataConfig.RANDOM_SEED)
 
     # 打印配置摘要
     print_config_summary()
