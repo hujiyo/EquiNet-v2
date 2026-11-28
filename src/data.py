@@ -833,7 +833,9 @@ def load_data_issue_dates(db_path=None, only_types=None):
             默认全取，宁可多排不可漏排。
 
     Returns:
-        {stock_code: [date, ...]}；表不存在时返回空 dict（不影响训练）
+        {stock_code: [date, ...]}；
+        None = data_issues 表不存在（审计还没写过库，属首次使用）；
+        其余读库错误（锁库 / 损坏 / 列缺失）一律抛出，不把「读失败」伪装成「没有问题日」。
     """
     import sqlite3
     if db_path is None:
@@ -856,8 +858,14 @@ def load_data_issue_dates(db_path=None, only_types=None):
             rows = conn.execute(sql, params).fetchall()
         finally:
             conn.close()
-    except Exception:
-        return out
+    except sqlite3.OperationalError as e:
+        # 「表还不存在」是首次使用库的正常状态；其它 OperationalError
+        # （锁库、列缺失等）是真的读失败，必须让调用方看到原始异常。
+        if 'no such table' in str(e).lower():
+            return None
+        raise RuntimeError(f"读取 data_issues 表失败（{db_path}）：{e}") from e
+    except Exception as e:
+        raise RuntimeError(f"读取 data_issues 表失败（{db_path}）：{e}") from e
     for code, d in rows:
         out.setdefault(code, []).append(int(d))
     return out
@@ -884,9 +892,15 @@ def apply_quality_exclusions(stock_info_list, issues=None):
     if issues is None:
         issues = load_data_issue_dates()
 
-    if not issues:
-        print("  数据质量排除: 未找到 data_issues 表或表为空，跳过"
+    if issues is None:
+        # 表不存在 = 审计还没写过库：质量排除没有生效，但训练仍可继续。
+        # 与「表存在但无问题日」必须分开说，否则关掉排除这件事看不出来。
+        print("  [!] data_issues 表不存在：数据质量排除未生效，先跑 audit --write"
               "（运行 python -m equinet_data_manager.audit --write 生成）")
+        print("  数据质量排除: 排除 0 个采样位置")
+        return 0
+    if not issues:
+        print("  数据质量排除: data_issues 表存在但无问题日，跳过")
         return 0
 
     total = 0

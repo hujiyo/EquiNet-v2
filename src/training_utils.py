@@ -552,10 +552,23 @@ def evaluate_model(model, eval_inputs, eval_targets, eval_cumulative_returns,
         if eval_daily_returns is not None:
             eval_daily_returns = [r for r, m in zip(eval_daily_returns, tradeable_mask) if m]
 
-    try:
-        auc = roc_auc_score(all_targets, all_preds)
-    except ValueError:
+    # 预测里出现 NaN/Inf 意味着数值已经发散。不能把它和「标签只有一类」
+    # 一起记成 AUC=0.5 —— 那会把训练崩溃伪装成随机水平。
+    n_nonfinite = int(np.sum(~np.isfinite(np.asarray(all_preds))))
+    if n_nonfinite:
+        raise RuntimeError(
+            f'评估预测含 {n_nonfinite} 个 NaN/Inf —— 训练数值已发散，不能把 AUC 记为 0.5')
+
+    if np.unique(all_targets).size < 2:
+        # 单类标签下 ROC 没有定义；这是采样窗口本身没有负/正样本，
+        # 不是模型失效。显式记录，保持原字段 0.5。
+        print('[!] 评估集只有一个类别，AUC 无定义，按 0.5 记录')
         auc = 0.5
+    else:
+        try:
+            auc = roc_auc_score(all_targets, all_preds)
+        except ValueError as e:
+            raise RuntimeError(f'pooled AUC 计算失败（标签不止一类）：{e}') from e
 
     # 逐日口径判别力（daily AUC / IC / ICIR）。
     # pooled AUC 把「哪几天整体好」也算成判别力，那部分对选股不可用；
