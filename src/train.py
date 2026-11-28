@@ -16,6 +16,7 @@ import math
 import copy
 import random
 import csv
+import json
 import argparse
 import shutil
 from datetime import datetime
@@ -760,9 +761,9 @@ def _run_selfcheck_before_training():
         from equinet_data_manager.selfcheck import prerequisites
         findings = prerequisites(DataConfig.DB_PATH)
     except Exception as e:
-        print(f"  ⚠ 自检无法运行：{e}")
-        print("  ⚠ 训练继续，但「数据前提是否成立」未经验证")
-        return
+        # 自检本身跑不起来（模块改名/库不可读/自检自身 bug）时，门禁等于不存在。
+        # 打印后继续训练会让「数据前提是否成立」静默失守，所以这里必须中止。
+        raise RuntimeError(f"训练前自检无法运行：{e}") from e
 
     for f in findings:
         print(f"  {f}")
@@ -777,6 +778,68 @@ def _run_selfcheck_before_training():
     if errors:
         print(f"  [!] {len(errors)} 个错误被忽略（STRICT_SELFCHECK=False）")
     print("=" * 60)
+
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _market_index_coverage_problems(first_day, last_day):
+    """极端行情输入的首末日期是否覆盖训练/验证/测试窗口。"""
+    windows = (
+        ('训练', DataConfig.TRAIN_START_DATE, DataConfig.TRAIN_END_DATE),
+        ('验证', DataConfig.VAL_START_DATE, DataConfig.VAL_END_DATE),
+        ('测试', DataConfig.TEST_START_DATE, DataConfig.TEST_END_DATE),
+    )
+    problems = []
+    for name, start, end in windows:
+        if start and first_day > int(start):
+            problems.append(f'{name}窗口起始 {start} 早于输入首日 {first_day}')
+        if end and last_day < int(end):
+            problems.append(f'{name}窗口截止 {end} 晚于输入末日 {last_day}')
+    return '；'.join(problems)
+
+
+def _market_index_snapshot():
+    """极端行情过滤输入的实际状态：开关、路径、日期范围与覆盖情况。
+
+    只按 os.path.exists 记「启用」会把开关关掉的 run、以及只覆盖部分
+    窗口的输入都记成「过滤生效」，快照与日志因此与实际训练不一致。
+    """
+    info = {'enabled': False, 'path': None, 'range': None,
+            'coverage_ok': True, 'warning': None}
+    if not DataConfig.EXCLUDE_EXTREME_MARKET:
+        return info
+
+    path = DataConfig.MARKET_BREADTH_PATH
+    if not os.path.isfile(path):
+        return info
+
+    with open(path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise RuntimeError(f"market_index.json 不是日期列表：{path}")
+
+    dates = []
+    for d in data:
+        v = d.get('yyyymmdd')
+        if v is None:
+            v = str(d['date']).replace('-', '')
+        dates.append(int(v))
+    dates.sort()
+
+    info['enabled'] = True
+    info['path'] = os.path.relpath(path, _REPO_ROOT)
+    info['range'] = [dates[0], dates[-1]] if dates else None
+    if not dates:
+        info['coverage_ok'] = False
+        info['warning'] = 'market_index.json 为空，没有可用于过滤的日期'
+        return info
+
+    problems = _market_index_coverage_problems(dates[0], dates[-1])
+    if problems:
+        info['coverage_ok'] = False
+        info['warning'] = problems
+    return info
 
 
 if __name__ == "__main__":
@@ -817,18 +880,27 @@ if __name__ == "__main__":
     # 配置快照随 run 落盘：种子与其余配置同地位，论文复现与消融分组只认这份 JSON
     # 极端行情过滤的输入（out/market_index.json）是训练的实际输入之一，且会被
     # market_index.py 重新生成覆盖：run 目录的 other/ 里留一份当时用的版本。
-    market_index_used = os.path.exists(DataConfig.MARKET_BREADTH_PATH)
+    # 「是否生效」同时取决于开关与文件存在，输入日期还必须覆盖各窗口。
+    market_info = _market_index_snapshot()
+    market_index_used = market_info['enabled']
     snapshot_path = save_config_snapshot(
         run_dir, label=args.label, seed=DataConfig.RANDOM_SEED,
-        extra={'market_index_used': market_index_used})
+        extra={'market_index_used': market_index_used,
+               'market_index': market_info})
     print(f"  配置快照已保存: {os.path.relpath(snapshot_path, DataConfig.OUTPUT_DIR)}")
     other_dir = os.path.join(run_dir, 'other')
     os.makedirs(other_dir, exist_ok=True)
     if market_index_used:
         shutil.copy2(DataConfig.MARKET_BREADTH_PATH, os.path.join(other_dir, 'market_index.json'))
-        print("  极端行情过滤: 启用（输入已归档到 other/market_index.json）")
-    else:
+        range_str = (f"日期范围 {market_info['range'][0]}~{market_info['range'][1]}"
+                     if market_info['range'] else "日期范围为空")
+        print(f"  极端行情过滤: 启用（输入已归档到 other/market_index.json，{range_str}）")
+    elif DataConfig.EXCLUDE_EXTREME_MARKET:
         print("  极端行情过滤: 未启用（market_index.json 不存在，样本整体剔除自动跳过）")
+    else:
+        print("  极端行情过滤: 未启用（EXCLUDE_EXTREME_MARKET=False）")
+    if market_info['warning']:
+        print(f"  [!] 极端行情过滤覆盖范围异常: {market_info['warning']}")
 
     # ========== 特征归一化器配置 ==========
     print("\n" + "="*60)
