@@ -22,6 +22,9 @@ from config import (
     SAMPLING, SAMPLE_COLUMNS, SAMPLE_SELECT_SQL, CLOSE_RAW_IDX, MAX_WORKERS,
     CURRENT_POOL, INFORMATIONAL_ISSUE_TYPES, pool_join_sql, load_stock_codes,
 )
+# 极端行情日的判定与生成端共用同一个函数，避免「生成时按一套口径、加载时按另一套」
+# 导致 JSON 里的交易日与训练实际剔除的交易日不一致。
+from market_index import extreme_market_side
 from multiprocessing import Pool, cpu_count
 from concurrent.futures import ThreadPoolExecutor
 from sklearn.preprocessing import QuantileTransformer, StandardScaler
@@ -1130,6 +1133,7 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
     eval_day_indices = []
     eval_daily_returns = []
     eval_tradeable_masks = []
+    price_stats = {'windows': 0, 'high_price_windows': 0, 'high_price_positives': 0}
 
     for stock_idx, stock_info in enumerate(test_stock_info):
         data_length = len(stock_info['data'])
@@ -1187,6 +1191,7 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
             generate_label, calculate_returns,
             start_min_override=start_min,
             start_max_override=start_max,
+            filter_stats=price_stats,
         )
 
         if inputs is None:
@@ -1237,6 +1242,13 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
             eval_tradeable_mask_array = eval_tradeable_mask_array[finite_mask]
             eval_day_indices = [d for d, m in zip(eval_day_indices, finite_mask) if m]
             eval_daily_returns = [r for r, m in zip(eval_daily_returns, finite_mask) if m]
+
+    total_candidates = price_stats['windows']
+    dropped = price_stats['high_price_windows']
+    pct = (dropped / total_candidates * 100) if total_candidates else 0.0
+    print(f"  高价过滤(不复权收盘价>{DataConfig.MAX_UNADJ_CLOSE_PRICE:g}): "
+          f"丢弃 {dropped}/{total_candidates} 个候选窗口（{pct:.1f}%），"
+          f"其中正样本 {price_stats['high_price_positives']} 个")
 
     return (eval_inputs_array, eval_targets_array,
             eval_returns_array, np.asarray(eval_day_indices),
@@ -1364,7 +1376,8 @@ def normalize_and_validate_context_window(stock_data, start_idx, context_length,
     验证项：
         1. 基准日（start_idx-1）的 OHLC、VWAP 和 volume 非零
         2. 上下文窗口的 close 和 volume 非零
-        3. 最新价格过滤：上下文最后一天收盘价不超过40元
+        3. 高价过滤：上下文最后一天（预测日）的不复权收盘价不超过
+           DataConfig.MAX_UNADJ_CLOSE_PRICE（默认 40.0）
         4. 涨停过滤：窗口内任何一天涨跌幅不超过 11%
         5. 上下文最后一天涨停过滤（可选，通过 DataConfig 控制）
         6. 归一化后无 nan/inf
@@ -1389,10 +1402,10 @@ def normalize_and_validate_context_window(stock_data, start_idx, context_length,
     if np.any(closes == 0) or np.any(volumes == 0):
         return None
 
-    # 高价股过滤：必须用**不复权**收盘价（CLOSE_RAW_IDX）。
+    # 高价过滤：必须用**不复权**收盘价（CLOSE_RAW_IDX），判上下文最后一天（预测日）。
     # CLOSE_IDX 存的是后复权价，它随时间膨胀（复权因子单调递增），
-    # 用它判 `> 40` 会让越靠近今天的样本被误杀越严重 —— 正好毁掉验证/测试集。
-    if input_seq_raw[:, CLOSE_RAW_IDX][-1] > 40:
+    # 用它判阈值会让越靠近今天的样本被误杀越严重 —— 正好毁掉验证/测试集。
+    if input_seq_raw[:, CLOSE_RAW_IDX][-1] > DataConfig.MAX_UNADJ_CLOSE_PRICE:
         return None
 
     if check_limit_up:
@@ -1524,6 +1537,41 @@ def normalize_and_validate_context_window(stock_data, start_idx, context_length,
 
     return input_seq
 
+def _count_label_positive_starts(stock_data, starts, context_length, future_days,
+                                 label_day1_use_open, label_fn):
+    """统计给定窗口按标签口径为正的样本数（只用于高价过滤的丢弃量统计）。
+
+    与 `_vectorized_process_stock` 的标签计算同口径：Day1 按开关取开盘→收盘或
+    前收→收盘，Day2/Day3 收盘→收盘；调用方传入的 starts 都满足完整未来窗口。
+    分母为 0 的位置按 NaN/inf 处理（标签比较为 False → 0），不额外兜底。
+    """
+    starts = np.asarray(starts, dtype=np.intp)
+    fs = starts + context_length
+    context_last_close = stock_data[starts + context_length - 1, 3]
+    f_closes = np.stack(
+        [stock_data[fs + d, 3] for d in range(future_days)], axis=1)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        safe_ctx = np.where(context_last_close != 0, context_last_close, 1.0)
+        t1_open = stock_data[fs, 0]
+        safe_open = np.where(t1_open != 0, t1_open, 1.0)
+        safe_c0 = np.where(f_closes[:, 0] != 0, f_closes[:, 0], 1.0)
+        safe_c1 = np.where(f_closes[:, 1] != 0, f_closes[:, 1], 1.0)
+        if label_day1_use_open:
+            day1 = (f_closes[:, 0] - t1_open) / safe_open
+        else:
+            day1 = (f_closes[:, 0] - context_last_close) / safe_ctx
+        day2 = (f_closes[:, 1] - f_closes[:, 0]) / safe_c0
+        day3 = (f_closes[:, 2] - f_closes[:, 1]) / safe_c1
+
+    label_batch = getattr(label_fn, 'batch', None)
+    if label_batch is not None:
+        return int(np.sum(label_batch(day1, day2, day3).astype(bool)))
+    return int(sum(
+        1 for d1, d2, d3 in zip(day1, day2, day3)
+        if label_fn(day1_change=d1, day2_change=d2, day3_change=d3) == 1
+    ))
+
+
 def _vectorized_process_stock(stock_info, stock_idx, context_length, future_days,
                               required_length, ma_window, limit_threshold,
                               filter_last_day_limit_up, label_day1_use_open,
@@ -1536,7 +1584,8 @@ def _vectorized_process_stock(stock_info, stock_idx, context_length, future_days
                               start_max_override=None,
                               excluded_market_dates=None,
                               compute_keys=True,
-                              return_daily_returns=True):
+                              return_daily_returns=True,
+                              filter_stats=None):
     """
     向量化处理单只股票的所有合法窗口
 
@@ -1566,6 +1615,10 @@ def _vectorized_process_stock(stock_info, stock_idx, context_length, future_days
             消费，random 策略/采样模式下传 False 省去百万级 tuple 构建）
         return_daily_returns: 是否物化变长逐日收益列表（评估集需要；
             训练池等只消费累计收益的场景传 False，省去逐样本列表构建）
+        filter_stats: 可选的累计统计字典（由调用方跨股票聚合）。传 None 不计。
+            键 windows / high_price_windows / high_price_positives 分别累计
+            候选窗口数、被高价过滤丢弃的窗口数、其中按标签口径为正的样本数。
+            compute_labels=False 时只累计前两项。
 
     Returns:
         (inputs, targets, returns_arr, keys, available_days, daily_returns_list) 或
@@ -1611,15 +1664,27 @@ def _vectorized_process_stock(stock_info, stock_idx, context_length, future_days
     prev_days = stock_data[all_starts - 1]
 
     valid = np.ones(N, dtype=bool)
+    if filter_stats is not None:
+        filter_stats['windows'] = filter_stats.get('windows', 0) + N
 
     valid &= prev_days[:, 3] != 0
     valid &= prev_days[:, 5] != 0
     valid &= np.all(prev_days[:, :4] != 0, axis=1)
     valid &= np.all(raw_windows[:, :, 3] != 0, axis=1)
     valid &= np.all(raw_windows[:, :, 5] != 0, axis=1)
-    # 高价股过滤：用**不复权**收盘价（CLOSE_RAW_IDX），保持原语义。
+    # 高价过滤：用**不复权**收盘价（CLOSE_RAW_IDX）判上下文最后一天（预测日）。
     # CLOSE_IDX 是后复权价，随时间膨胀，用它判定会系统性误杀近年样本。
-    valid &= raw_windows[:, -1, CLOSE_RAW_IDX] <= 40
+    high_price = raw_windows[:, -1, CLOSE_RAW_IDX] > DataConfig.MAX_UNADJ_CLOSE_PRICE
+    valid &= ~high_price
+    if filter_stats is not None and np.any(high_price):
+        filter_stats['high_price_windows'] = (
+            filter_stats.get('high_price_windows', 0) + int(high_price.sum()))
+        if compute_labels:
+            filter_stats['high_price_positives'] = (
+                filter_stats.get('high_price_positives', 0)
+                + _count_label_positive_starts(
+                    stock_data, all_starts[high_price], context_length,
+                    future_days, label_day1_use_open, label_fn))
 
     # 涨停过滤（可选）
     if check_limit_up:
@@ -1909,11 +1974,17 @@ def load_excluded_market_dates():
     """
     从 market_index.json 加载极端行情日期集合
 
-    涨跌比（上涨家数/下跌家数）超过 EXTREME_UP_DOWN_RATIO 的日期视为极端行情日。
+    判定为双向：上涨家数/下跌家数 ≥ EXTREME_UP_DOWN_RATIO（普涨）
+    或 下跌家数/上涨家数 ≥ EXTREME_UP_DOWN_RATIO（普跌）。
     未来窗口落在这些日期的样本标签由市场 beta 驱动，不属于主力运作信号，应剔除。
+    判定函数与生成端 market_index.extreme_market_side 共用，避免两端口径分叉。
+
+    加载时校验 JSON 首末日期是否覆盖训练/验证/测试窗口；不覆盖只打印 [!] 告警，
+    训练继续（用文件里已有的日期做过滤）。
 
     Returns:
-        set[int] 或 None: 极端日期集合（yyyymmdd），未启用或文件不存在时返回 None
+        set[int] 或 None: 极端日期集合（yyyymmdd）；未启用或文件不存在时返回 None，
+        文件存在但为空时返回空集合
     """
     if not DataConfig.EXCLUDE_EXTREME_MARKET:
         return None
@@ -1927,17 +1998,38 @@ def load_excluded_market_dates():
     with open(path, 'r', encoding='utf-8') as f:
         data = json.load(f)
 
+    if not data:
+        print(f"  [!] 市场宽度数据为空({path})，极端行情过滤未生效，训练继续")
+        return set()
+
+    dates = sorted(int(d['yyyymmdd']) for d in data)
+    first_day, last_day = dates[0], dates[-1]
+    print(f"  市场宽度数据: {first_day} ~ {last_day}，共 {len(dates)} 个交易日")
+
+    # 覆盖区间：训练/验证/测试窗口各自需要 [起始日, 截止日] 都在宽度数据内。
+    # 不中止训练：缺的日期就是过滤不到，告警让这件事可见即可。
+    problems = []
+    for name, start, end in (
+            ('训练', DataConfig.TRAIN_START_DATE, DataConfig.TRAIN_END_DATE),
+            ('验证', DataConfig.VAL_START_DATE, DataConfig.VAL_END_DATE),
+            ('测试', DataConfig.TEST_START_DATE, DataConfig.TEST_END_DATE)):
+        if start and first_day > int(start):
+            problems.append(f'{name}窗口起始 {start} 早于输入首日 {first_day}')
+        if end and last_day < int(end):
+            problems.append(f'{name}窗口截止 {end} 晚于输入末日 {last_day}')
+    if problems:
+        print(f"  [!] 市场宽度数据覆盖不足({path}): {'；'.join(problems)}")
+        print("      极端行情过滤只按文件内已有日期生效，训练继续")
+
     threshold = DataConfig.EXTREME_UP_DOWN_RATIO
     excluded = set()
     for d in data:
-        up, down = d['up_count'], d['down_count']
-        ratio = up / down if down > 0 else float('inf')
-        if ratio >= threshold:
+        if extreme_market_side(d['up_count'], d['down_count'], threshold):
             excluded.add(d['yyyymmdd'])
 
+    print(f"  极端行情过滤: {len(excluded)} 个交易日(双向涨跌比≥{threshold:g}，普涨+普跌)")
     if excluded:
         sorted_dates = sorted(excluded)
-        print(f"  极端行情过滤: {len(excluded)} 个交易日(涨跌比≥{threshold})")
         print(f"    首个: {sorted_dates[0]}, 末个: {sorted_dates[-1]}")
 
     return excluded
@@ -2019,6 +2111,7 @@ def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool
     all_returns = []
     sample_key_to_pool_idx = {}
     total_samples = 0
+    price_stats = {'windows': 0, 'high_price_windows': 0, 'high_price_positives': 0}
 
     context_length = DataConfig.CONTEXT_LENGTH
     future_days = DataConfig.FUTURE_DAYS
@@ -2052,6 +2145,7 @@ def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool
             compute_returns=not sampling_mode,
             compute_keys=need_keys,
             return_daily_returns=False,
+            filter_stats=price_stats,
         )
         inputs, targets, returns_arr, keys, _, _, tradeable_mask = result
 
@@ -2079,6 +2173,14 @@ def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool
         all_returns.append(returns_arr)
         for i, key in enumerate(keys):
             sample_key_to_pool_idx[key] = base_idx + i
+
+    total_candidates = price_stats['windows']
+    dropped = price_stats['high_price_windows']
+    pct = (dropped / total_candidates * 100) if total_candidates else 0.0
+    label_part = ("（采样模式未计标签）" if sampling_mode
+                  else f"，其中正样本 {price_stats['high_price_positives']} 个")
+    print(f"  高价过滤(不复权收盘价>{DataConfig.MAX_UNADJ_CLOSE_PRICE:g}): "
+          f"丢弃 {dropped}/{total_candidates} 个候选窗口（{pct:.1f}%）{label_part}")
 
     if len(all_inputs) == 0:
         raise ValueError("预计算结果为空：没有有效的训练样本")

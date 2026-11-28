@@ -2,7 +2,7 @@
 
 # EquiNet
 
-![Python](https://img.shields.io/badge/Python-3.x-3776AB?logo=python&logoColor=white) ![PyTorch](https://img.shields.io/badge/PyTorch-2.6.0-EE4C2C?logo=pytorch&logoColor=white) ![CUDA](https://img.shields.io/badge/CUDA-12.4-76B900?logo=nvidia&logoColor=white) ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?logo=scikitlearn&logoColor=white) ![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white) ![Data Source](https://img.shields.io/badge/Data%20Source-Baostock%20%2F%20AKShare-F9A03C) ![License](https://img.shields.io/badge/License-Apache_2.0-blue?logo=apache&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![PyTorch](https://img.shields.io/badge/PyTorch-2.14.1-EE4C2C?logo=pytorch&logoColor=white) ![CUDA](https://img.shields.io/badge/CUDA-12.6-76B900?logo=nvidia&logoColor=white) ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?logo=scikitlearn&logoColor=white) ![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white) ![Data Source](https://img.shields.io/badge/Data%20Source-Baostock%20%2F%20AKShare-F9A03C) ![License](https://img.shields.io/badge/License-Apache_2.0-blue?logo=apache&logoColor=white)
 
 </div>
 
@@ -65,8 +65,22 @@ EquiNet 服务；将来别的项目要用同一份副本数据，也指向这个
 - `stock_daily`：日行情数据（stock_code, date, OHLCV, exchange, vwap, m5, m10, m20, 后复权列）
 - `stock_pool`：股票池管理（stock_code, pool_type, is_active）
 - `stock_metadata`：股票元信息（stock_code, stock_name, market, is_st, market_cap）
+- `index_daily`：大盘指数行情（index_code 带交易所前缀如 `sh.000001`，date, OHLC, preclose, volume, amount, pct_chg）
+- `index_meta`：指数代码与名称对应（index_code, index_name）
+
+> 指数表主键带交易所前缀，与个股表的裸 6 位代码分开：`sh.000001`（上证指数）与 `000001`（平安银行）不会撞车。
 
 > 数据维护与数据使用完全隔离：写入只发生在 `equinet-data-manager`，`src/` 通过 SQLite 只读查询获取训练数据。
+
+### 数据窗口
+
+| 划分 | 日期窗口 | 口径 |
+|---|---|---|
+| 训练 | 2016-01-01 ~ 2022-12-31 | 标签窗口为预测日 t 的 T+1 ~ T+3 |
+| 验证 | 2023-01-01 ~ 2025-12-31 | 按日期窗口评估（不再按 split_point），首个预测日 = 窗口起始日当天或其后的第一个交易日 |
+| 测试 | 2026-01-01 ~ 2026-07-31 | 末个预测日比截止日早 3 个交易日：标签窗口不得越过 `TEST_END_DATE`，因此测试窗少 3 个预测日 |
+
+上下文为预测日 t 及之前共 45 个交易日；标签只读 t+1 ~ t+3。日期常量定义在 `src/config.py:DataConfig`。
 
 ## 数据管理
 
@@ -91,7 +105,7 @@ cd - >/dev/null
 
 # 训练 & 推理（本仓库）
 python src/market_index.py       # 可选：生成 out/market_index.json（极端行情过滤的数据源）
-python src/train.py
+python src/train.py --label baseline
 python src/run.py
 ```
 
@@ -120,9 +134,18 @@ python src/run.py
    python src/market_index.py --start 20200101 --end 20261231
    python src/market_index.py --open          # 生成后浏览器打开市场指数看板
    ```
-2. 训练时 `data.py` 读取该文件，将未来窗口落在「涨跌比 ≥ 阈值」日期的样本整体剔除（既不作正样本也不作负样本）。
+   宽度只统计 `stock_pool` 里 `pool_type='selected'` 的**今日成分**回溯全历史（幸存者口径：已退市/已移出池的股票不参与历史宽度统计）。生成时会打印来源池、覆盖区间（首末日与交易日数）以及双向极端行情日数量。
+2. 训练时 `data.py` 读取该文件，将未来窗口（T+1 ~ T+3）落在极端行情日的样本整体剔除（既不作正样本也不作负样本）。
 
-阈值与开关在 `config.py` 中配置：`EXCLUDE_EXTREME_MARKET`（总开关）、`EXTREME_UP_DOWN_RATIO`（涨跌比阈值，默认 50.0）。**未生成 `market_index.json` 时自动跳过过滤并打印提示，不影响训练**。
+涨跌比判定是**双向**的：`up/down ≥ 阈值`（普涨）或 `down/up ≥ 阈值`（普跌）都算极端行情日，两者都会被剔除。阈值与开关在 `config.py` 中配置：`EXCLUDE_EXTREME_MARKET`（总开关）、`EXTREME_UP_DOWN_RATIO`（默认 50.0）。
+
+加载时会校验 JSON 首末日期是否覆盖训练/验证/测试窗口；不覆盖时打印显式 `[!]` 告警，训练继续（只按文件内已有日期过滤）。**未生成 `market_index.json` 时自动跳过过滤并打印提示，不影响训练**。
+
+## 高价过滤
+
+上下文最后一天（预测日）的**不复权**收盘价超过 `MAX_UNADJ_CLOSE_PRICE`（默认 40.0）的窗口整体丢弃。阈值在 `config.py:DataConfig` 定义，标量 `normalize_and_validate_context_window` 与向量化 `_vectorized_process_stock` 两条路径共用。
+
+必须用不复权价判定：后复权价随时间膨胀（复权因子单调递增），按复权价判会系统性误杀近年样本。训练池与评估集在加载时打印被丢弃的候选窗口数、占比，以及其中按标签口径为正的样本数。
 
 ## 推理与全区间回测
 
