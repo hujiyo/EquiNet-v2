@@ -31,6 +31,19 @@ Phase 0 —— 可信评估协议
 | 截面信号 | 无 | 逐日 Spearman IC、ICIR |
 | 噪声对照 | 无 | 每日内随机选股 Monte Carlo，给出百分位 |
 
+## 标签口径（与训练同一条代码）
+
+面板里的 `label` 直接调用 `config.generate_label.batch`（训练侧
+`data._vectorized_process_stock` 用的也是它），Day1 涨跌幅按
+`DataConfig.LABEL_DAY1_USE_OPEN`：
+
+- `True`（当前）：Day1 = (T+1 收盘 − T+1 开盘) / T+1 开盘，只反映当天日内涨幅；
+- `False`：Day1 = (T+1 收盘 − T 收盘) / T 收盘，含 T+1 开盘的隔夜跳空。
+
+Day2/Day3 恒为收盘→收盘。止损口径（`ret3_stop`）用的是同一个 Day1，因为
+`config.calculate_returns` 在训练侧收到的 day1_change 也是这一口径；若这里换成
+收盘→收盘，同一个「标签」在协议与训练里就不是同一个东西了。
+
 ## 成本
 
 按 hzy 2026-09-26 的决定：EquiNet 不建模交易成本（与资金体量相关）。
@@ -65,7 +78,7 @@ sys.path.insert(0, PROJECT_ROOT)
 # 池口径从 config 取（config 是 EquiNet 与 equinet-data-manager 的唯一接口处），
 # 本文件不再自己 import 数据包 —— 否则就出现了第二个知道外部路径的地方。
 from config import (  # noqa: E402
-    DataConfig, pool_join_sql, CURRENT_POOL, pool_scope_label,
+    DataConfig, pool_join_sql, CURRENT_POOL, pool_scope_label, generate_label,
 )
 
 
@@ -210,7 +223,15 @@ def load_panel(begin=DEFAULT_BEGIN, end=None, db_path=None, pool=None,
         ret3 = (c3 - o1) / safe_o1
 
         # 现行止损口径，逐条对齐 config.calculate_returns
-        d1 = (c1 - o1) / safe_o1                       # LABEL_DAY1_USE_OPEN=True
+        # day1 与训练侧 DataConfig.LABEL_DAY1_USE_OPEN 同口径：
+        #   True  → (close[t+1]-open[t+1])/open[t+1]，只含日内涨幅
+        #   False → (close[t+1]-close[t])/close[t]，含隔夜跳空
+        # 标签与止损规则都用它（训练侧把同一个 day1_change 同时喂给 generate_label
+        # 与 calculate_returns），两处若用不同基准，同一条"标签"就不是同一个东西。
+        if DataConfig.LABEL_DAY1_USE_OPEN:
+            d1 = (c1 - o1) / safe_o1
+        else:
+            d1 = (c1 - c0) / np.where(c0 != 0, c0, np.nan)
         d2 = (c2 - c1) / np.where(c1 != 0, c1, np.nan)
         ret_stop = ret3.copy()
         m1 = d1 <= -0.03                                        # 规则1：次日开盘止损
@@ -223,25 +244,16 @@ def load_panel(begin=DEFAULT_BEGIN, end=None, db_path=None, pool=None,
         open_gap = (o1 - c0) / np.where(c0 != 0, c0, np.nan)
         tradable = open_gap < OPEN_LIMIT
 
-        # 标签：config.generate_label 的五条硬规则（逐位等价的向量化版本）。
-        # 加进来是为了把「模型在标签上的 AUC」换算成「收益尺度上的期望值」——
-        # 这是本项目此前完全缺失的一层校准。
-        day1 = (c1 - c0) / np.where(c0 != 0, c0, np.nan)
-        day2 = (c2 - c1) / np.where(c1 != 0, c1, np.nan)
+        # 标签：直接调用 config.generate_label 的向量化快路径（.batch），与训练侧
+        # data._vectorized_process_stock 同一条代码、逐位等价。加进来是为了把
+        # 「模型在标签上的 AUC」换算成「收益尺度上的期望值」—— 这是本项目此前
+        # 完全缺失的一层校准。
+        day2 = d2
         day3 = (c3 - c2) / np.where(c2 != 0, c2, np.nan)
-        cum2 = day1 + day2
-        cum3 = day1 + day2 + day3
-        mx = np.maximum(np.maximum(day1, day2), day3)
-        label = (
-            ((day1 >= 0.05) & (cum3 >= 0.03))
-            | ((cum2 >= 0.06) & (day1 > 0.01) & (day2 > 0.01) & (cum3 >= 0.03))
-            | ((day1 >= 0.01) & (day2 >= 0.01) & (day3 >= 0.01) & (cum3 >= 0.06))
-            | ((mx >= 0.08) & (cum3 >= 0.06) & (day1 >= -0.02))
-            | ((cum3 >= 0.08) & (day1 >= -0.02))
-        ).astype(np.float64)
+        label = generate_label.batch(d1, day2, day3).astype(np.float64)
 
         finite = np.isfinite(ret3) & np.isfinite(ret_stop) & np.isfinite(open_gap)
-        finite = finite & np.isfinite(cum3)
+        finite = finite & np.isfinite(d1 + d2 + day3)      # 三天涨跌幅都算得出来
         tradable = tradable & finite
         if not tradable.any():
             continue
@@ -259,7 +271,7 @@ def load_panel(begin=DEFAULT_BEGIN, end=None, db_path=None, pool=None,
             day[d]['ret3'].append(ret3[j])
             day[d]['ret3_stop'].append(ret_stop[j])
             day[d]['label'].append(label[j])
-            day[d]['day1'].append(day1[j])
+            day[d]['day1'].append(d1[j])
             for w in PAST_WINDOWS:
                 day[d][f'past{w}'].append(past[w][j])
 

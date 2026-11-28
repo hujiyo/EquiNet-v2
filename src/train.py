@@ -95,9 +95,13 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
     has_val = len(val_stock_info) > 0
     if has_val:
         print("创建验证集评估数据集...")
+        # 与测试集写法一致，走日期窗口：首个预测日 = VAL_START_DATE 当天（或其后的
+        # 第一个交易日），末个预测日不晚于 VAL_END_DATE。旧的 start_key/end_key 口径
+        # 从 val_split_point 起，首个预测日会比 VAL_START_DATE 晚约 CONTEXT_LENGTH 个
+        # 交易日，选模窗口与 README 声明的「首个预测日 = 区间起始日」不符。
         eval_inputs, eval_targets, eval_cumulative_returns, eval_day_indices, eval_daily_returns, eval_tradeable_mask = create_fixed_evaluation_dataset(
             val_stock_info, feature_normalizer,
-            start_key='val_split_point', end_key='test_split_point'
+            start_date=DataConfig.VAL_START_DATE, end_date=DataConfig.VAL_END_DATE
         )
         print(f"  验证集样本数: {len(eval_inputs)}")
     else:
