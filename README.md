@@ -137,13 +137,13 @@ python src/run.py
    宽度只统计 `stock_pool` 里 `pool_type='selected'` 的**今日成分**回溯全历史（幸存者口径：已退市/已移出池的股票不参与历史宽度统计）。生成时会打印来源池、覆盖区间（首末日与交易日数）以及双向极端行情日数量。
 2. 训练时 `data.py` 读取该文件，将未来窗口（T+1 ~ T+3）落在极端行情日的样本整体剔除（既不作正样本也不作负样本）。
 
-涨跌比判定是**双向**的：`up/down ≥ 阈值`（普涨）或 `down/up ≥ 阈值`（普跌）都算极端行情日，两者都会被剔除。阈值与开关在 `config.py` 中配置：`EXCLUDE_EXTREME_MARKET`（总开关）、`EXTREME_UP_DOWN_RATIO`（默认 50.0）。
+涨跌比判定是**双向**的：`up/down ≥ 阈值`（普涨）或 `down/up ≥ 阈值`（普跌）都算极端行情日，两者都会被剔除。此前只按 `up/down` 剔除普涨日；现按 `up/down` 与 `down/up` 双向剔除普跌日，全平盘日（`up=down=0`）不再视为极端日。这是**训练数据构成的行为变更**，当前宽度数据实测新增 9 个普跌剔除日。阈值与开关在 `config.py` 中配置：`EXCLUDE_EXTREME_MARKET`（总开关）、`EXTREME_UP_DOWN_RATIO`（默认 50.0）。
 
-加载时会校验 JSON 首末日期是否覆盖训练/验证/测试窗口；不覆盖时打印显式 `[!]` 告警，训练继续（只按文件内已有日期过滤）。**未生成 `market_index.json` 时自动跳过过滤并打印提示，不影响训练**。
+加载时按训练/验证窗口内 `stock_daily` 的**真实交易日**校验覆盖，休市日不算缺口；不覆盖时打印显式 `[!]` 并列出缺失交易日数量与首末日，训练继续（只按文件内已有日期过滤）。测试窗口不校验：极端过滤只作用于训练池。**未生成 `market_index.json` 时自动跳过过滤并打印提示，不影响训练**。
 
 ## 高价过滤
 
-上下文最后一天（预测日）的**不复权**收盘价超过 `MAX_UNADJ_CLOSE_PRICE`（默认 40.0）的窗口整体丢弃。阈值在 `config.py:DataConfig` 定义，标量 `normalize_and_validate_context_window` 与向量化 `_vectorized_process_stock` 两条路径共用。
+上下文最后一天（预测日）的**不复权**收盘价超过 `MAX_UNADJ_CLOSE_PRICE`（默认 40.0）或为非有限值（NaN/inf）的窗口整体丢弃。阈值在 `config.py:DataConfig` 定义，标量 `normalize_and_validate_context_window` 与向量化 `_vectorized_process_stock` 两条路径共用。
 
 必须用不复权价判定：后复权价随时间膨胀（复权因子单调递增），按复权价判会系统性误杀近年样本。训练池与评估集在加载时打印被丢弃的候选窗口数、占比，以及其中按标签口径为正的样本数。
 

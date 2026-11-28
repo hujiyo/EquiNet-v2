@@ -33,7 +33,8 @@ from data import (
     precompute_training_pool,
     sample_from_pool,
     sample_temporal_from_pool,
-    TemporalSampler
+    TemporalSampler,
+    market_index_coverage_problems
 )
 
 from training_utils import (
@@ -787,22 +788,6 @@ def _run_selfcheck_before_training():
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _market_index_coverage_problems(first_day, last_day):
-    """极端行情输入的首末日期是否覆盖训练/验证/测试窗口。"""
-    windows = (
-        ('训练', DataConfig.TRAIN_START_DATE, DataConfig.TRAIN_END_DATE),
-        ('验证', DataConfig.VAL_START_DATE, DataConfig.VAL_END_DATE),
-        ('测试', DataConfig.TEST_START_DATE, DataConfig.TEST_END_DATE),
-    )
-    problems = []
-    for name, start, end in windows:
-        if start and first_day > int(start):
-            problems.append(f'{name}窗口起始 {start} 早于输入首日 {first_day}')
-        if end and last_day < int(end):
-            problems.append(f'{name}窗口截止 {end} 晚于输入末日 {last_day}')
-    return '；'.join(problems)
-
-
 def _market_index_snapshot():
     """极端行情过滤输入的实际状态：开关、路径、日期范围与覆盖情况。
 
@@ -839,10 +824,10 @@ def _market_index_snapshot():
         info['warning'] = 'market_index.json 为空，没有可用于过滤的日期'
         return info
 
-    problems = _market_index_coverage_problems(dates[0], dates[-1])
+    problems = market_index_coverage_problems(dates)
     if problems:
         info['coverage_ok'] = False
-        info['warning'] = problems
+        info['warning'] = '；'.join(problems)
     return info
 
 
@@ -884,7 +869,8 @@ if __name__ == "__main__":
     # 配置快照随 run 落盘：种子与其余配置同地位，论文复现与消融分组只认这份 JSON
     # 极端行情过滤的输入（out/market_index.json）是训练的实际输入之一，且会被
     # market_index.py 重新生成覆盖：run 目录的 other/ 里留一份当时用的版本。
-    # 「是否生效」同时取决于开关与文件存在，输入日期还必须覆盖各窗口。
+    # 「是否生效」同时取决于开关与文件存在，输入日期还必须覆盖训练/验证窗口的
+    # 真实交易日（测试窗口不参与，极端过滤只作用于训练池）。
     market_info = _market_index_snapshot()
     market_index_used = market_info['enabled']
     snapshot_path = save_config_snapshot(

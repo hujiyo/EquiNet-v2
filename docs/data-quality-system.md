@@ -284,7 +284,7 @@ python -m equinet_data_manager      # 选项 8：生成 PIT 池（依赖上一�
 python -m equinet_data_manager      # 选项 6：重新审计（池变了范围要跟着变）
 
 # 训练
-python src/train.py             # 启动即自检；自动读 data_issues 跳过污染样本
+python src/train.py --label <标签>   # 启动即自检；自动读 data_issues 跳过污染样本
 
 # 随时
 python -m equinet_data_manager      # 选项 9：系统自检
