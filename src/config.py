@@ -123,14 +123,27 @@ class DataConfig:
     # False: day1使用收盘到收盘的涨跌幅 (close[T+1]-close[T])/close[T]，包含隔夜跳空
     LABEL_DAY1_USE_OPEN = True
 
+    # ========== 高价过滤 ==========
+    # 上下文最后一天（预测日）的**不复权**收盘价超过此值，或该值非有限（NaN/inf），
+    # 即丢弃整个窗口。非有限值必须并入无效：旧口径 `<= 阈值` 会把 NaN 判无效，
+    # 只写 `> 阈值` 会让 NaN 的比较为 False 而悄悄变成有效。
+    # 必须用不复权价：后复权价随时间膨胀（复权因子单调递增），按它判会系统性
+    # 误杀近年样本。阈值由标量（normalize_and_validate_context_window）与
+    # 向量化（_vectorized_process_stock）两条窗口路径共用；加载端会打印
+    # 被丢弃的窗口数，以及其中按标签口径为正的样本数。
+    MAX_UNADJ_CLOSE_PRICE = 40.0
+
     # ========== 极端行情过滤 ==========
     # 市场普涨/普跌日的标签由 beta 驱动而非个股主力运作，属于噪声标签。
-    # 涨跌比（上涨家数/下跌家数）超过 EXTREME_UP_DOWN_RATIO 的日期视为极端行情日，
-    # 未来窗口落在这些日期的样本既不作正样本也不作负样本，直接剔除。
-    # 使用前需先运行 src/market_index.py 生成 out/market_index.json
+    # 此前只按 up/down 剔除普涨日；现按 up/down 与 down/up 双向剔除普跌日，
+    # 全平盘日（up=down=0）不再视为极端日。这是训练样本构成的行为变更
+    # （当前宽度数据实测新增 9 个普跌剔除日）。
+    # 未来窗口（T+1 ~ T+3）落在这些日期的样本既不作正样本也不作负样本，直接剔除。
+    # 宽度数据由 src/market_index.py 生成 out/market_index.json（selected 的今日
+    # 成分回溯历史，属幸存者口径）；使用前先运行该脚本，加载端会校验覆盖区间。
     MARKET_BREADTH_PATH = os.path.join(OUTPUT_DIR, 'market_index.json')
     EXCLUDE_EXTREME_MARKET = True     # 是否启用极端行情过滤
-    EXTREME_UP_DOWN_RATIO = 50.0      # 涨跌比阈值（上涨家数/下跌家数 ≥ 此值视为极端）
+    EXTREME_UP_DOWN_RATIO = 50.0      # 双向涨跌比阈值：up/down 或 down/up ≥ 此值即极端
 
     # 评估参数
     EVAL_BATCH_SIZE = 512
@@ -346,12 +359,15 @@ def generate_label(day1_change, day2_change, day3_change):
 
     ========== 核心概念区分 ==========
     【涨跌幅】vs【收益率】：
-    - 涨跌幅：基准是前一日收盘价，用于判断股票走势强弱
-      * Day1涨跌幅 = (T+1收盘 - T日收盘) / T日收盘
-      * Day2涨跌幅 = (T+2收盘 - T+1收盘) / T+1收盘
-      * Day3涨跌幅 = (T+3收盘 - T+2收盘) / T+2收盘
-    - 收益率：基准是买入价（T+1开盘价），用于计算投资回报
-      * 不在此函数中使用，仅用于评估模型表现
+    - 涨跌幅：用于判断股票走势强弱，本函数只读这三天的涨跌幅
+      * Day1（LABEL_DAY1_USE_OPEN=True，默认）：
+          (T+1收盘 - T+1开盘) / T+1开盘 —— 开盘→收盘的日内涨幅
+      * Day1（LABEL_DAY1_USE_OPEN=False）：
+          (T+1收盘 - T日收盘) / T日收盘 —— 收盘→收盘，包含隔夜跳空
+      * Day2 = (T+2收盘 - T+1收盘) / T+1收盘
+      * Day3 = (T+3收盘 - T+2收盘) / T+2收盘
+    - 收益率：基准是买入价（T+1开盘价），由 calculate_returns 计算，用于评估模型表现
+      * 不在此函数中使用
 
     ========== 可用变量说明 ==========
     Args:
@@ -365,10 +381,11 @@ def generate_label(day1_change, day2_change, day3_change):
     - min_day = min(day1_change, day2_change, day3_change)（最小涨跌幅）
 
     ========== 规则说明 ==========
-    当前实现使用五条件规则，满足任一即返回1（强势信号）：
+    当前实现使用五条件规则，满足任一即返回1（强势信号）。
+    规则中的「累计」均指 cum_3day（Day1+Day2+Day3 三天累计）：
     1. 单日爆发：Day1≥5% 且 累计≥3%
     2. 双日接力：Day1+Day2≥6% 且 Day1,Day2>1% 且 累计≥3%
-    3. 稳健上涨：Day1,Day2,Day3≥1% 且 累计≥5%
+    3. 稳健上涨：Day1,Day2,Day3≥1% 且 累计≥6%
     4. 爆发后延续：任意一天≥8% 且 累计≥6% 且 Day1≥-2%
     5. 累计达标：3天累计≥8% 且 Day1≥-2%    
 
@@ -665,9 +682,13 @@ def print_config_summary():
     print(f"  采样策略: {DataConfig.SAMPLING_STRATEGY} ({'时间顺序采样' if DataConfig.SAMPLING_STRATEGY == 'temporal' else '随机采样'})")
     print(f"  训练集范围: {DataConfig.TRAIN_START_DATE} ~ {DataConfig.TRAIN_END_DATE}")
     print(f"  验证集范围: {DataConfig.VAL_START_DATE} ~ {DataConfig.VAL_END_DATE}")
-    print(f"  测试集起始: {DataConfig.TEST_START_DATE} ~ 最新")
+    print(f"  测试集范围: {DataConfig.TEST_START_DATE} ~ "
+          f"{DataConfig.TEST_END_DATE if DataConfig.TEST_END_DATE else '最新'}")
     print(f"  上下文长度: {DataConfig.CONTEXT_LENGTH}")
     print(f"  涨停过滤: {'开启' if DataConfig.FILTER_CONTEXT_LAST_DAY_LIMIT_UP else '关闭'}")
+    print(f"  高价过滤: 预测日不复权收盘价 > {DataConfig.MAX_UNADJ_CLOSE_PRICE:g} 丢弃窗口")
+    print(f"  极端行情过滤: {'开启' if DataConfig.EXCLUDE_EXTREME_MARKET else '关闭'}"
+          f"（双向涨跌比≥{DataConfig.EXTREME_UP_DOWN_RATIO:g}，普涨/普跌）")
     print(f"  评估批处理大小: {DataConfig.EVAL_BATCH_SIZE}")
     print(f"  最大持仓: {DataConfig.MAX_HOLDINGS}  每日买入上限: {DataConfig.MAX_BUY_PER_DAY if DataConfig.MAX_BUY_PER_DAY > 0 else '不限'}")
     print(f"标签参数:")

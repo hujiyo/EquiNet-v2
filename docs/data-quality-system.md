@@ -284,7 +284,7 @@ python -m equinet_data_manager      # 选项 8：生成 PIT 池（依赖上一�
 python -m equinet_data_manager      # 选项 6：重新审计（池变了范围要跟着变）
 
 # 训练
-python src/train.py             # 启动即自检；自动读 data_issues 跳过污染样本
+python src/train.py --label <标签>   # 启动即自检；自动读 data_issues 跳过污染样本
 
 # 随时
 python -m equinet_data_manager      # 选项 9：系统自检
@@ -410,10 +410,12 @@ python -m equinet_data_manager.adjust_factor --fetch --only-missing   # 断点�
      只在 `contract._SAMPLE_SOURCE` 一处定义），因此不存在「改了 SELECT
      忘了改 `cols`」这种会让模型静默读错列的错位
    - 价格列以**原列名**别名取出（`open_adj AS open` …），下游索引不用改
-   - 末尾追加 `sd.close AS close_raw`（`CLOSE_RAW_IDX` = 16），供高价股过滤使用
-2. **两处硬编码绝对价格过滤已改用不复权价**（下标改用具名常量，不再写 `16`）
-   - `src/data.py` `normalize_and_validate_context_window`：`input_seq_raw[:, CLOSE_RAW_IDX][-1] > 40`
-   - `src/data.py` `_vectorized_process_stock`：`raw_windows[:, -1, CLOSE_RAW_IDX] <= 40`
+   - 末尾追加 `sd.close AS close_raw`（`CLOSE_RAW_IDX` = 15），供高价过滤使用
+2. **两处绝对价格过滤统一用不复权价与配置常量**（下标用具名常量，阈值取
+   `DataConfig.MAX_UNADJ_CLOSE_PRICE`，按预测日 = 上下文最后一天判定）
+   - `src/data.py` `normalize_and_validate_context_window`：`input_seq_raw[:, CLOSE_RAW_IDX][-1] > DataConfig.MAX_UNADJ_CLOSE_PRICE`
+   - `src/data.py` `_vectorized_process_stock`：`raw_windows[:, -1, CLOSE_RAW_IDX] > DataConfig.MAX_UNADJ_CLOSE_PRICE`
+   - 训练池与评估集加载时打印被丢弃的候选窗口数与其中正样本数
 3. **9 个衍生特征已在后复权价上重算**
    - `features.py:compute_features_for_stock(..., price_col='close_adj')`
    - `database.py:_STOCK_DAILY_COLUMNS` 加入复权列以支持读取
@@ -435,10 +437,10 @@ load_and_preprocess_data(max_stocks=None, num_workers=None)
 | # | 检查项 | 结果 |
 |---|---|---|
 | a | 低内存加载（10.3s） | 通过 |
-| b | `stock_data` 列数 = 17 | 通过 (3900, 17) |
-| c/d | 与 DB 逐位对账 **18,926 行** | 第3列 vs `close_adj` 错 **0**；第16列 vs `close` 错 **0**；比值 vs `adj_factor` 错 **0** |
+| b | `stock_data` 列数 | 以代码为准：当前 `SAMPLE_COLUMNS` 为 16 列（15 个输入列 + `close_raw`） |
+| c/d | 与 DB 逐位对账 **18,926 行** | 第3列 vs `close_adj` 错 **0**；`CLOSE_RAW_IDX` 列 vs `close` 错 **0**；比值 vs `adj_factor` 错 **0** |
 | e | 高价股过滤口径差异 | 不复权口径 1.93% / 复权口径 **40.11%**（差值 **38.18 个百分点**） |
-| f | 评估集构建 | `(8703, 45, 19)`，无 NaN/inf |
+| f | 评估集构建 | 窗口 45 天 × 18 维；样本行数随股票池与日期窗口变化，以代码为准；无 NaN/inf |
 | g | 质量排除 | 100 只中 68 只命中，排除 1,463 个采样位置 |
 | h | 除权日标签修正 | 见下 |
 
@@ -467,7 +469,7 @@ load_and_preprocess_data(max_stocks=None, num_workers=None)
 - 加载路径（`max_stocks` 子集）已在 2026-09-25 逐位对账验证；列语义此后收敛到
   `contract.SAMPLE_COLUMNS` / `SAMPLE_SELECT_SQL`，SELECT 由契约生成。
 - `train.py` 全量路径（不传 `max_stocks`）仍未实测。首次全量训练前跑一次
-  `python src/train.py` 并观察内存；`MAX_WORKERS=4`（原 8）。
+  `python src/train.py --label <标签>` 并观察内存；`MAX_WORKERS=4`（原 8）。
 - **`selfcheck run_all` 已于 2026-09-26 傍晚在 25 GB 可用内存下完整复跑**
   （538.9s），并当场抓出「626 行修复后 `close_adj` 未重物化」这一遗漏
   （588 行不一致），修复后复跑 0 错 0 警。

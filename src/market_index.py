@@ -3,7 +3,7 @@
 """
 市场指数计算与可视化
 
-从数据库中读取所有 selected 池股票的行情数据，
+从数据库中读取 selected 池（今日成分回溯全历史）股票的行情数据，
 按日期计算全市场平均涨跌幅，生成 HTML 可视化看板。
 
 用法:
@@ -37,6 +37,32 @@ from config import DataConfig  # noqa: E402
 DEFAULT_DB_PATH = DataConfig.DB_PATH
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, 'out')
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
+
+# 市场宽度数据源池：宽度按「今日 selected 池成分」回溯全历史。
+# 这是幸存者口径 —— 已退市/已移出池的股票不参与历史宽度统计。
+# 生成时把来源池、覆盖区间与极端行情日数量打印出来，读端只认 JSON 里的逐日计数。
+BREADTH_POOL = 'selected'
+
+
+def extreme_market_side(up_count, down_count, threshold=None):
+    """极端行情日判定（双向）：返回 'up'（普涨）/ 'down'（普跌）/ None。
+
+    口径：上涨家数/下跌家数 >= 阈值（普涨），或 下跌家数/上涨家数 >= 阈值（普跌）。
+    任一侧家数为 0 时该侧比例视为无穷大；两边都为 0（全平盘）不算极端日。
+    阈值默认取 DataConfig.EXTREME_UP_DOWN_RATIO，训练侧加载同一份 JSON 时复用本函数，
+    保证「生成端」与「消费端」对哪一天属于极端行情的判断完全一致。
+    """
+    if threshold is None:
+        threshold = DataConfig.EXTREME_UP_DOWN_RATIO
+    if down_count <= 0:
+        return 'up' if up_count > 0 else None
+    if up_count <= 0:
+        return 'down' if down_count > 0 else None
+    if up_count / down_count >= threshold:
+        return 'up'
+    if down_count / up_count >= threshold:
+        return 'down'
+    return None
 
 # ── 数据 JSON 占位符 ──
 #   历史 raw 字符串里把 DATA 直接拼进 JS，现在改为把整段 JSON 注入到页面里
@@ -75,10 +101,10 @@ def compute_market_index(db_path, start_date=None, end_date=None):
         SELECT sd.stock_code, sd.date, sd.close
         FROM stock_daily sd
         JOIN stock_pool sp ON sd.stock_code = sp.stock_code
-        WHERE sp.pool_type='selected' AND sp.is_active=1
+        WHERE sp.pool_type=? AND sp.is_active=1
         ORDER BY sd.stock_code, sd.date ASC
     """
-    df = pd.read_sql_query(query, conn)
+    df = pd.read_sql_query(query, conn, params=(BREADTH_POOL,))
     conn.close()
 
     if df.empty:
@@ -300,6 +326,16 @@ def main():
         sys.exit(1)
 
     print(f"共 {len(data)} 个交易日，区间: {data[0]['date']} ~ {data[-1]['date']}")
+    print(f"来源池: {BREADTH_POOL}（今日成分回溯，幸存者口径）")
+    print(f"覆盖区间: {data[0]['yyyymmdd']} ~ {data[-1]['yyyymmdd']}，"
+          f"共 {len(data)} 个交易日")
+
+    threshold = DataConfig.EXTREME_UP_DOWN_RATIO
+    sides = [extreme_market_side(d['up_count'], d['down_count'], threshold) for d in data]
+    n_up = sum(1 for s in sides if s == 'up')
+    n_down = sum(1 for s in sides if s == 'down')
+    print(f"极端行情日(双向涨跌比≥{threshold:g}): {n_up + n_down} 天"
+          f"（普涨 {n_up} / 普跌 {n_down}）")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     output_path = os.path.join(OUTPUT_DIR, 'market_index.html')
