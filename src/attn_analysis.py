@@ -34,11 +34,11 @@ from model import create_model
 from data import (
     load_and_preprocess_data,
     create_fixed_evaluation_dataset,
+    eval_window_bounds,
     FeatureNormalizer,
 )
 from training_utils import _get_amp_context, create_eval_criterion
 from run import list_available_models, select_model, load_model
-
 
 
 def _mask_mha_head(mha, head_idx, head_dim):
@@ -315,8 +315,18 @@ def main():
     print(f"\n正在加载数据集...")
     train_stock_info, val_stock_info, test_stock_info = load_and_preprocess_data()
 
+    # 与 train.py 的验证集同口径：按日期窗口，首个预测日 = VAL_START_DATE 当天
+    # （或其后的第一个交易日），末个预测日的标签窗口不越过 VAL_END_DATE。
     eval_inputs, eval_targets, eval_cumulative_returns, eval_day_indices, eval_daily_returns, eval_tradeable_mask = \
-        create_fixed_evaluation_dataset(val_stock_info, feature_normalizer)
+        create_fixed_evaluation_dataset(
+            val_stock_info, feature_normalizer,
+            start_date=DataConfig.VAL_START_DATE, end_date=DataConfig.VAL_END_DATE
+        )
+    _first, _last = eval_window_bounds(val_stock_info,
+                                       DataConfig.VAL_START_DATE,
+                                       DataConfig.VAL_END_DATE)
+    print(f"  验证集预测日范围: {_first} ~ {_last}（配置 {DataConfig.VAL_START_DATE} ~ "
+          f"{DataConfig.VAL_END_DATE}）")
     print(f"  验证集样本数: {len(eval_inputs)}")
 
     original_state_dict = copy.deepcopy(model.state_dict())

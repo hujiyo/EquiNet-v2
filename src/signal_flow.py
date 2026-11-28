@@ -14,6 +14,7 @@ from config import ModelConfig, DataConfig, DeviceConfig, LossConfig
 from data import (
     load_and_preprocess_data,
     create_fixed_evaluation_dataset,
+    eval_window_bounds,
     FeatureNormalizer,
 )
 from training_utils import create_eval_criterion
@@ -191,9 +192,17 @@ def main():
 
     print("加载数据集...")
     train_stock_info, val_stock_info, test_stock_info = load_and_preprocess_data()
+    # 与 train.py 的验证集同口径：按日期窗口，首个预测日 = VAL_START_DATE 当天
+    # （或其后的第一个交易日），末个预测日的标签窗口不越过 VAL_END_DATE。
     eval_inputs, eval_targets, _, _, _, _ = create_fixed_evaluation_dataset(
-        val_stock_info, feature_normalizer
+        val_stock_info, feature_normalizer,
+        start_date=DataConfig.VAL_START_DATE, end_date=DataConfig.VAL_END_DATE
     )
+    _first, _last = eval_window_bounds(val_stock_info,
+                                       DataConfig.VAL_START_DATE,
+                                       DataConfig.VAL_END_DATE)
+    print(f"验证集预测日范围: {_first} ~ {_last}（配置 {DataConfig.VAL_START_DATE} ~ "
+          f"{DataConfig.VAL_END_DATE}）")
     print(f"验证集: {len(eval_inputs)} 样本")
 
     # 前向信号流

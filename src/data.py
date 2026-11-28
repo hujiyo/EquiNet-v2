@@ -468,7 +468,10 @@ def process_single_file(args):
         val_start_date: 验证集起始日期 (YYYYMMDD)，0表示无验证集
         val_end_date: 验证集截止日期 (YYYYMMDD)
         test_start_date: 测试集起始日期 (YYYYMMDD)
-        test_end_date: 测试集截止日期 (YYYYMMDD)，0/None = 到数据末尾
+        test_end_date: 测试集截止日期 (YYYYMMDD)，0/None = 到数据末尾。
+            这里只接收不使用：测试窗末界由 create_fixed_evaluation_dataset 的
+            end_date 负责（预测日与标签窗口都不得越过该日），在数据数组上截断
+            保证不了标签不越界。
 
     Returns:
         dict or None: 包含股票信息的字典，数据不足时返回None
@@ -483,16 +486,10 @@ def process_single_file(args):
             return None
         test_split_point = test_indices[0]
 
-        # 测试集截止位置（不含）。原本测试集一律延伸到数据末尾，
-        # 于是「数据库最新日期」悄悄决定了评估区间 —— 想把窗口定死在 2023-2025
-        # 时做不到。0/None 保持原行为，非 0 时截断到该日期。
-        if test_end_date:
-            test_end_indices = np.where(times <= test_end_date)[0]
-            test_end_point = test_end_indices[-1] + 1 if len(test_end_indices) > 0 else test_split_point
-            # 末尾要留 REQUIRED_LENGTH 的余量，否则最后一个样本凑不出完整窗口
-            test_end_point = min(test_end_point + required_length, data_length)
-        else:
-            test_end_point = data_length
+        # 测试窗上界不在这里切数据：划分只决定各段的起始位置，末界由
+        # create_fixed_evaluation_dataset 的 end_date 按「标签窗口也不越过 end_date」
+        # 处理（见该函数的 end_date 分支）。在数据数组上截断只能保证预测日不越界，
+        # 标签/收益仍会读到 TEST_END_DATE 之后，正是旧 test_end_point 失效的方式。
 
         # 找到验证集起始位置（如果配置了验证集）
         if val_start_date > 0:
@@ -542,7 +539,6 @@ def process_single_file(args):
             'val_split_point': val_split_point,
             'val_end_point': val_end_point,
             'test_split_point': test_split_point,
-            'test_end_point': test_end_point,
             'times': times
         }
 
@@ -603,7 +599,7 @@ def load_and_preprocess_data(db_path=DataConfig.DB_PATH,
     采样边界设计：
     - 训练集：TRAIN_START_DATE ~ TRAIN_END_DATE
     - 验证集：VAL_START_DATE ~ VAL_END_DATE（训练时用于模型选择）
-    - 测试集：TEST_START_DATE ~ 数据库最新日期（训练结束后仅评估一次）
+    - 测试集：TEST_START_DATE ~ TEST_END_DATE（0/None 时到数据最新日期，训练结束后仅评估一次）
 
     Args:
         max_stocks: 只加载训练池中代码最小的 N 只股票。None = 全量（默认，训练用）。
@@ -719,7 +715,6 @@ def load_and_preprocess_data(db_path=DataConfig.DB_PATH,
             'data': stock_info['test_data'],
             'data_length': stock_info['data_length'],
             'test_split_point': stock_info['test_split_point'],
-            'test_end_point': stock_info['test_end_point'],
             'times': stock_info['times'],
             'pool_gap_ranges': gaps,
         })
@@ -1044,6 +1039,54 @@ class TemporalSampler:
         total_loops = sum(self.loop_counts)
         return looped_stocks_count, total_loops
 
+def check_split_dates():
+    """划分日期必须严格递增：训练 < 验证 < 测试。
+
+    评估集的上下界由 DataConfig 的日期常量决定（不再有 end_key 兜住
+    「验证不越界进测试集」），常量被改错时窗口会静默重叠，故在这里显式失败。
+    """
+    d = DataConfig
+    if not (d.TRAIN_END_DATE < d.VAL_START_DATE):
+        raise ValueError(f"划分日期错误: TRAIN_END_DATE={d.TRAIN_END_DATE} 必须早于 "
+                         f"VAL_START_DATE={d.VAL_START_DATE}")
+    if not (d.VAL_START_DATE <= d.VAL_END_DATE):
+        raise ValueError(f"划分日期错误: VAL_START_DATE={d.VAL_START_DATE} 不能晚于 "
+                         f"VAL_END_DATE={d.VAL_END_DATE}")
+    if not (d.VAL_END_DATE < d.TEST_START_DATE):
+        raise ValueError(f"划分日期错误: VAL_END_DATE={d.VAL_END_DATE} 必须早于 "
+                         f"TEST_START_DATE={d.TEST_START_DATE}")
+
+def eval_window_bounds(stock_info_list, start_date, end_date):
+    """评估窗口的**预测日**范围。
+
+    - 首个预测日：区间内第一个交易日（start_date 当天或其后的第一个交易日）；
+    - 末个预测日：满足 t + FUTURE_DAYS <= end_date 的最后一个交易日，
+      即 times[last_idx - FUTURE_DAYS]（last_idx = 最后一个 <= end_date 的数据下标）。
+      标签窗口读到 t+FUTURE_DAYS，所以末个预测日比 end_date 早 FUTURE_DAYS 个交易日；
+      打印范围必须按预测日口径，否则会比实际评估集多报几天。
+
+    跨股票取最小首个日、最大末日，用于把「验证集」三个字变成可核对的日期范围。
+    """
+    check_split_dates()
+    future_days = DataConfig.FUTURE_DAYS
+    first = last = None
+    for stock_info in stock_info_list:
+        times = stock_info.get('times')
+        if times is None:
+            continue
+        times = np.asarray(times)
+        after = times[times >= start_date]
+        if len(after):
+            d = int(after[0])
+            first = d if first is None else min(first, d)
+        mask = np.where(times <= end_date)[0]
+        if len(mask):
+            pred_idx = int(mask[-1]) - future_days
+            if pred_idx >= 0:
+                d = int(times[pred_idx])
+                last = d if last is None else max(last, d)
+    return first, last
+
 def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
                                      start_key='test_split_point', end_key=None,
                                      start_date=None, end_date=None):
@@ -1061,17 +1104,18 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
         start_date: 可选(int YYYYMMDD)。给定后 start_key 被忽略，评估区间的
                     **首个预测日**恰好落在 start_date 当天。
         end_date: 可选(int YYYYMMDD)。给定后 end_key 被忽略，评估区间的
-                  **末个预测日**不晚于 end_date。必须与 start_date 语义一致，
-                  否则 [start,end] 区间会错位。
+                  **标签窗口**不越过 end_date：末个预测日 t 满足 t+FUTURE_DAYS <= end_date。
+                  必须与 start_date 语义一致，否则 [start,end] 区间会错位。
 
-    ⚠ 口径统一（2026-09-27 修）：过去 train.py 的测试集走 start_key/end_key 分支，
-      导致测试窗口相较 [TEST_START, TEST_END] **整体后移约 CONTEXT_LENGTH 个交易日**
-      —— 丢掉 2023 年头两个多月，却把预测日溢出到 2026 年一季度。
-      run.py --begin 一直用的是 start_date 口径，两条路径互不一致。
-      现在测试集评估统一走 start_date/end_date；start_key/end_key 仅供验证集使用。
+    ⚠ 口径统一：验证集与测试集都走日期窗口（start_date/end_date），
+      首个预测日 = 区间起始日当天（或其后的第一个交易日）。
+      旧的 start_key/end_key 分支从 split_point 起，首个预测日比区间起始日晚
+      约 CONTEXT_LENGTH 个交易日，窗口整体后移；该分支现在只作为未给日期时的
+      兼容路径保留。
 
     返回: (inputs, targets, cumulative_returns, day_indices, daily_returns)
     """
+    check_split_dates()
     context_length = DataConfig.CONTEXT_LENGTH
     future_days = DataConfig.FUTURE_DAYS
     required_length = DataConfig.REQUIRED_LENGTH
@@ -1112,15 +1156,19 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
 
         # ---- 终点 ----
         if end_date is not None:
-            # 语义：**最后一个预测日** <= end_date。
-            # 预测日下标 = start_idx + CONTEXT_LENGTH - 1，故 start_idx 上界为
-            # last_idx - CONTEXT_LENGTH + 1；再与「留出 FUTURE_DAYS 给标签」的上界取小。
+            # 语义：**标签窗口也不越过 end_date**。
+            # 预测日下标 t = start_idx + CONTEXT_LENGTH - 1，标签/收益读 t+1 ~ t+FUTURE_DAYS。
+            # 故 t+FUTURE_DAYS <= end_date，即 times[start_idx + CONTEXT_LENGTH - 1 +
+            # FUTURE_DAYS] <= end_date。只约束预测日（t <= end_date）会让窗口末端
+            # FUTURE_DAYS 个预测日的标签读到 end_date 之后的数据，测试集因此不可复现。
+            # 代价：测试窗末端少 FUTURE_DAYS(=3) 个预测日。BUFFER 日（t+FUTURE_DAYS+1）
+            # 只参与涨停判断、不进标签/收益，不纳入本上界，允许比 end_date 晚 1 个交易日。
             if times_info is None:
                 continue
             mask_end = np.where(np.asarray(times_info) <= end_date)[0]
             if len(mask_end) == 0:
                 continue
-            start_max = int(mask_end[-1]) - context_length + 1
+            start_max = int(mask_end[-1]) - context_length + 1 - future_days
         elif end_key is not None:
             end_point = stock_info.get(end_key, data_length)
             start_max = min(end_point, data_length) - required_length
