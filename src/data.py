@@ -1039,6 +1039,54 @@ class TemporalSampler:
         total_loops = sum(self.loop_counts)
         return looped_stocks_count, total_loops
 
+def check_split_dates():
+    """划分日期必须严格递增：训练 < 验证 < 测试。
+
+    评估集的上下界由 DataConfig 的日期常量决定（不再有 end_key 兜住
+    「验证不越界进测试集」），常量被改错时窗口会静默重叠，故在这里显式失败。
+    """
+    d = DataConfig
+    if not (d.TRAIN_END_DATE < d.VAL_START_DATE):
+        raise ValueError(f"划分日期错误: TRAIN_END_DATE={d.TRAIN_END_DATE} 必须早于 "
+                         f"VAL_START_DATE={d.VAL_START_DATE}")
+    if not (d.VAL_START_DATE <= d.VAL_END_DATE):
+        raise ValueError(f"划分日期错误: VAL_START_DATE={d.VAL_START_DATE} 不能晚于 "
+                         f"VAL_END_DATE={d.VAL_END_DATE}")
+    if not (d.VAL_END_DATE < d.TEST_START_DATE):
+        raise ValueError(f"划分日期错误: VAL_END_DATE={d.VAL_END_DATE} 必须早于 "
+                         f"TEST_START_DATE={d.TEST_START_DATE}")
+
+def eval_window_bounds(stock_info_list, start_date, end_date):
+    """评估窗口的**预测日**范围。
+
+    - 首个预测日：区间内第一个交易日（start_date 当天或其后的第一个交易日）；
+    - 末个预测日：满足 t + FUTURE_DAYS <= end_date 的最后一个交易日，
+      即 times[last_idx - FUTURE_DAYS]（last_idx = 最后一个 <= end_date 的数据下标）。
+      标签窗口读到 t+FUTURE_DAYS，所以末个预测日比 end_date 早 FUTURE_DAYS 个交易日；
+      打印范围必须按预测日口径，否则会比实际评估集多报几天。
+
+    跨股票取最小首个日、最大末日，用于把「验证集」三个字变成可核对的日期范围。
+    """
+    check_split_dates()
+    future_days = DataConfig.FUTURE_DAYS
+    first = last = None
+    for stock_info in stock_info_list:
+        times = stock_info.get('times')
+        if times is None:
+            continue
+        times = np.asarray(times)
+        after = times[times >= start_date]
+        if len(after):
+            d = int(after[0])
+            first = d if first is None else min(first, d)
+        mask = np.where(times <= end_date)[0]
+        if len(mask):
+            pred_idx = int(mask[-1]) - future_days
+            if pred_idx >= 0:
+                d = int(times[pred_idx])
+                last = d if last is None else max(last, d)
+    return first, last
+
 def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
                                      start_key='test_split_point', end_key=None,
                                      start_date=None, end_date=None):
@@ -1067,6 +1115,7 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
 
     返回: (inputs, targets, cumulative_returns, day_indices, daily_returns)
     """
+    check_split_dates()
     context_length = DataConfig.CONTEXT_LENGTH
     future_days = DataConfig.FUTURE_DAYS
     required_length = DataConfig.REQUIRED_LENGTH

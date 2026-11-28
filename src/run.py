@@ -199,8 +199,10 @@ def load_feature_normalizer(run_dir):
         return FeatureNormalizer.load(run_normalizer)
 
     if os.path.exists(DataConfig.NORMALIZER_PATH):
+        with open(DataConfig.NORMALIZER_PATH, 'rb') as f:
+            global_md5 = hashlib.md5(f.read()).hexdigest()[:8]
         print(f"\n  ⚠ 回退全局归一化器（旧 run 的输入分布可能不可复现）: "
-              f"{DataConfig.NORMALIZER_PATH}")
+              f"{DataConfig.NORMALIZER_PATH}  md5={global_md5}")
         return FeatureNormalizer.load(DataConfig.NORMALIZER_PATH)
 
     print(f"\n  ⚠ 错误: 归一化器文件不存在: {DataConfig.NORMALIZER_PATH}")
