@@ -8,7 +8,7 @@
 
 ## 项目简介
 
-基于历史数据进行统计建模，对未来3天是否具有短期上涨趋势进行打分
+基于历史数据进行统计建模，对未来趋势进行对齐
 
 ## 核心方法与文献
 
@@ -155,7 +155,7 @@ python src/run.py --begin 20230101            # 全区间回测：从 2023-01-01
 python src/run.py --begin 2023-03-01          # 容错：2023-03-01 / 2023/03/01 等写法均可
 ```
 
-`--begin` 指定后评估区间变为 `[begin, 最新]`，忽略训练/验证/测试集划分——模型用 begin 之前的历史做上下文，首个预测日恰好落在 begin 当天（无数据泄漏）。区间过长时终端只显示首尾，完整逐日统计导出到所选模型所在的 run 目录 `out/<日期戳>/daily_stats_<时间戳>.json`（与该模型的 `<模型名>_classification.png` 同住一个 run 目录）。
+`--begin` 指定后评估区间变为 `[begin, 最新]`，忽略训练/验证/测试集划分——模型用 begin 之前的历史做上下文，首个预测日恰好落在 begin 当天（无数据泄漏）。区间过长时终端只显示首尾，完整逐日统计导出到所选模型所在的 run 目录 `out/<label>/daily_stats_<时间戳>.json`（与该模型的 `<模型名>_classification.png` 同住一个 run 目录）。
 
 评估只加载所选模型所在 run 目录归档的 `normalizer.pkl`；该文件缺失时直接报错，不借用全局 `src/normalizer.pkl`（它是共享单文件，重新拟合会覆盖，会让旧 run 的输入分布静默改变）。`run.py`、`attn_analysis.py`、`signal_flow.py`、`visualize_attention.py` 都按模型所在目录取归一化器。
 
@@ -167,7 +167,7 @@ python src/run.py --begin 2023-03-01          # 容错：2023-03-01 / 2023/03/01
 
 ```bash
 python src/visualize_daily.py                 # 自动取 out/ 各 run 目录下最新的 daily_stats_*.json
-python src/visualize_daily.py out/<日期戳>/xxx.json --open   # 指定文件并浏览器打开
+python src/visualize_daily.py out/<label>/xxx.json --open     # 指定文件并浏览器打开
 ```
 
 读取每日统计 JSON 生成 HTML 看板，直观展示回测期间每个交易日的选股数量与收益率。
@@ -176,24 +176,25 @@ python src/visualize_daily.py out/<日期戳>/xxx.json --open   # 指定文件�
 
 ```
 model_loss_top1_p1_11pct_thr0_485_auc0_6182_ep29_1214_1930.pth
-  │         │    │          │        │       │      └── 时间戳
+  │         │    │          │        │       │      └── 保存时间（月日_时分）
   │         │    │          │        │       └── 最佳轮次
-  │         │    │          │        └── AUC
-  │         │    │          └── 阈值（实盘用）
+  │         │    │          │        └── pooled AUC
+  │         │    │          └── 阈值
   │         │    └── 收益率
-  │         └── Top-K
+  │         └── TOP_K
   └── 模型类型（model_loss / model_ic）
 ```
 
-model_loss - 按验证集 loss 保存的最佳模型
-model_ic - 按验证集逐日 IC 保存的最佳模型
-top1 - Top1%选股，k取1
-p1_11pct - 收益率 +1.11% 在测试集上的收益率
-thr0_485 - 阈值 0.485（预测值≥0.485即入选Top1%）
-auc0_6182 - AUC 0.6182
-ep29 - 第29轮
-1214_1930 - 12月14日19:30
-...可能有其它字段
+model_loss - 按验证集 loss 选出的最佳模型
+model_ic - 按验证集逐日 IC 选出的最佳模型
+top1 - `TOP_K`（默认 1，即预测分数前 1% 的样本；范围是整个测试集合并后的 1%，不是每天取 1 只）
+p1_11pct - 该模型在测试集 Top1% 样本上的平均收益率 +1.11%；负值写成 `n`，如 `n0_57pct` = −0.57%
+thr0_485 - 测试集按预测分数排序后第 Top1% 名样本的分数 0.485（预测值 ≥ 0.485 即落入 Top1%）
+auc0_6182 - 测试集的 pooled AUC 0.6182（全测试集合并计算，不是逐日 AUC 的均值）
+ep29 - 第 29 轮
+1214_1930 - 12 月 14 日 19:30
+
+> 文件名里的收益率 / 阈值 / AUC 是这次训练结束时在测试集上回测出的统计值，只作记录：`run.py` 推理不读文件名，阈值按当前评估窗口重新计算。
 
 ## 环境配置示例
 
@@ -249,8 +250,6 @@ python src/visualize_attention.py
 ## 项目修改LOG
 
 - 2026.11.30:环境 Python 3.12→3.14（torch 2.14.1+cu126 与其余包版本不变）；`environment.yaml` 固定 python=3.14.10，`equinet-data-manager` 的 `requires-python` 同步为 >=3.14
-- 2026.10.1:环境全面升级并锁定版本（Python 3.13→3.12、torch 2.6.0+cu124→2.14.1+cu126、pandas 2.3.2→3.0.6、numpy 2.3.3→2.5.3、scikit-learn 1.7.1→1.9.1）；环境清单拆分为 `environment.yaml`（conda 层）+ `requirements.txt`（pip 层，含 CUDA 源与全部锁版本）；修复 `muon-optimizer` 误装 PyPI 同名包导致优化器缺少 `p.grad is None` 保护与 `reshape` 的问题；本地环境与实验室服务器（RTX 4090）逐包对齐
-- 2026.9.27:数据区间重划（训练 `2016~2022`、验证 `2023~2025`、测试 `2026-01-01~2026-07-31`），三个区间统一为「首个预测日 = 区间起始日当天」；Transformer 层数 6→4；归一化器随之在训练区间上重新拟合；`create_fixed_evaluation_dataset` 新增 `start_date` / `end_date` 口径，`attn_analysis.py` / `signal_flow.py` 同步改用验证集口径
 - 2026.8.31:新增K线形态特征
 - 2026.7.16:将Embedding的几何正则从SIGReg更新为VISReg
 - 2026.6.24:新增极端行情过滤（剔除市场普涨普跌日的噪声标签）与市场宽度工具；评估集支持 `--begin` 全区间回测；新增每日统计导出与 HTML 看板
@@ -284,13 +283,11 @@ python src/visualize_attention.py
 - 2025.5.12:增加mark积分制判别最优模型,但保留原判别机制
 - 2025.5.1:项目start ~
 
-## 参与项目贡献的两种路径
+## 贡献方式
 
-> 1. 联系hujiyo并加入项目维护者 --> 新建分支（`dev_yourname`）-->维护项目
-> 2. Fork 本仓库 --> 建立 Pull Request
+> Fork 本仓库 --> 提 PR
 
 ## 联系方式
 
-- Name: "hujiyo"
 - 邮箱: "hj18914255909@outlook.com"
 - WeChat: "wx17601516389"
