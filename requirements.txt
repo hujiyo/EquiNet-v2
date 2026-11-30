@@ -1,7 +1,7 @@
 # EquiNet 依赖锁版本清单（pip 层）
 #
 # 与实验室服务器 10.108.13.244 上的 conda 环境 equinet 逐包对齐。
-# 目标平台：Windows / Linux，Python 3.12，CUDA 12.6 wheels
+# 目标平台：Windows / Linux，Python 3.14，CUDA 12.6 wheels
 #
 # 安装：
 #     conda env create -f environment.yaml

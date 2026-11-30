@@ -2,7 +2,7 @@
 
 # EquiNet
 
-![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![PyTorch](https://img.shields.io/badge/PyTorch-2.14.1-EE4C2C?logo=pytorch&logoColor=white) ![CUDA](https://img.shields.io/badge/CUDA-12.6-76B900?logo=nvidia&logoColor=white) ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?logo=scikitlearn&logoColor=white) ![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white) ![Data Source](https://img.shields.io/badge/Data%20Source-Baostock%20%2F%20AKShare-F9A03C) ![License](https://img.shields.io/badge/License-Apache_2.0-blue?logo=apache&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white) ![PyTorch](https://img.shields.io/badge/PyTorch-2.14.1-EE4C2C?logo=pytorch&logoColor=white) ![CUDA](https://img.shields.io/badge/CUDA-12.6-76B900?logo=nvidia&logoColor=white) ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?logo=scikitlearn&logoColor=white) ![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white) ![Data Source](https://img.shields.io/badge/Data%20Source-Baostock%20%2F%20AKShare-F9A03C) ![License](https://img.shields.io/badge/License-Apache_2.0-blue?logo=apache&logoColor=white)
 
 </div>
 
@@ -199,7 +199,7 @@ ep29 - 第29轮
 
 环境拆成两份清单，二者是唯一事实来源：
 
-- `environment.yaml`：conda 层（Python 3.12 + pip）
+- `environment.yaml`：conda 层（Python 3.14 + pip）
 - `requirements.txt`：pip 层，锁定全部 Python 包版本与 CUDA 源
 
 > 之所以拆开：torch 的 CUDA wheel 只存在于 PyTorch 官方源，而 `environment.yaml` 的 pip 段无法指定 index-url。若直接写进去，重建时 pip 会回退安装 **CPU 版 torch**。
@@ -248,6 +248,7 @@ python src/visualize_attention.py
 
 ## 项目修改LOG
 
+- 2026.11.30:环境 Python 3.12→3.14（torch 2.14.1+cu126 与其余包版本不变）；`environment.yaml` 固定 python=3.14.10，`equinet-data-manager` 的 `requires-python` 同步为 >=3.14
 - 2026.10.1:环境全面升级并锁定版本（Python 3.13→3.12、torch 2.6.0+cu124→2.14.1+cu126、pandas 2.3.2→3.0.6、numpy 2.3.3→2.5.3、scikit-learn 1.7.1→1.9.1）；环境清单拆分为 `environment.yaml`（conda 层）+ `requirements.txt`（pip 层，含 CUDA 源与全部锁版本）；修复 `muon-optimizer` 误装 PyPI 同名包导致优化器缺少 `p.grad is None` 保护与 `reshape` 的问题；本地环境与实验室服务器（RTX 4090）逐包对齐
 - 2026.9.27:数据区间重划（训练 `2016~2022`、验证 `2023~2025`、测试 `2026-01-01~2026-07-31`），三个区间统一为「首个预测日 = 区间起始日当天」；Transformer 层数 6→4；归一化器随之在训练区间上重新拟合；`create_fixed_evaluation_dataset` 新增 `start_date` / `end_date` 口径，`attn_analysis.py` / `signal_flow.py` 同步改用验证集口径
 - 2026.8.31:新增K线形态特征
