@@ -22,11 +22,11 @@ import matplotlib.gridspec as gridspec
 from matplotlib.colors import LinearSegmentedColormap
 
 from config import ModelConfig, DataConfig, DeviceConfig
-from data import (load_and_preprocess_data, FeatureNormalizer,
+from data import (load_and_preprocess_data,
                   normalize_and_validate_context_window, generate_label,
                   calculate_returns)
 from training_utils import _get_amp_context
-from run import list_available_models, select_model, load_model
+from run import list_available_models, select_model, load_model, load_feature_normalizer
 
 def load_test_samples(test_stock_info, feature_normalizer, max_samples=300):
     """
@@ -552,6 +552,7 @@ def main():
     model_idx = select_model(models)
     selected_file = models[model_idx]
     model_path = os.path.join(DataConfig.OUTPUT_DIR, selected_file)
+    run_dir = os.path.dirname(model_path)
 
     print(f"\n  正在加载模型: {selected_file}")
     model, metadata = load_model(model_path, device)
@@ -565,13 +566,8 @@ def main():
     print(f"  参数量: {total_params:,}")
     print(f"  层数: {num_layers}  头数: {nhead}")
 
-    # 加载归一化器
-    if not os.path.exists(DataConfig.NORMALIZER_PATH):
-        print(f"\n  错误: 归一化器不存在: {DataConfig.NORMALIZER_PATH}")
-        print(f"  请先运行: python data.py")
-        return
-
-    feature_normalizer = FeatureNormalizer.load(DataConfig.NORMALIZER_PATH)
+    # 加载归一化器：只认所选模型所在 run 目录归档的副本，缺失即报错（不回退全局文件）
+    feature_normalizer, _ = load_feature_normalizer(run_dir)
 
     # 加载数据
     print(f"\n  正在加载数据...")

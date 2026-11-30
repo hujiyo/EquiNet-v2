@@ -185,29 +185,27 @@ def load_model(model_path, device):
 
 
 def load_feature_normalizer(run_dir):
-    """加载推理用的特征归一化器。
+    """加载推理用的特征归一化器，只认模型所在 run 目录归档的副本。
 
-    优先用权重所在 run 目录归档的副本（train.py 把本次实际使用的归一化器复制到
-    out/<label>/normalizer.pkl）；它缺失时才显式回退全局 DataConfig.NORMALIZER_PATH。
-    全局文件是共享单文件，重新拟合会覆盖 —— 旧 run 的输入分布可能因此不可复现。
+    train.py 把本次训练实际使用的归一化器复制到 out/<label>/normalizer.pkl；
+    评估必须用它，输入分布才与训练一致。缺失即报错，不回退全局
+    src/normalizer.pkl：那是共享单文件，重新拟合会覆盖，借用它会让旧 run
+    的输入分布静默换掉，评估结果不可复现。
+
+    Returns:
+        (normalizer, provenance)：provenance 记录归档文件路径与完整 md5，
+        供 daily_stats meta 记录归一化器来源。
     """
     run_normalizer = os.path.join(run_dir, 'normalizer.pkl')
-    if os.path.exists(run_normalizer):
-        with open(run_normalizer, 'rb') as f:
-            normalizer_md5 = hashlib.md5(f.read()).hexdigest()[:8]
-        print(f"正在加载归一化器（run 归档）: {run_normalizer}  md5={normalizer_md5}")
-        return FeatureNormalizer.load(run_normalizer)
-
-    if os.path.exists(DataConfig.NORMALIZER_PATH):
-        with open(DataConfig.NORMALIZER_PATH, 'rb') as f:
-            global_md5 = hashlib.md5(f.read()).hexdigest()[:8]
-        print(f"\n  ⚠ 回退全局归一化器（旧 run 的输入分布可能不可复现）: "
-              f"{DataConfig.NORMALIZER_PATH}  md5={global_md5}")
-        return FeatureNormalizer.load(DataConfig.NORMALIZER_PATH)
-
-    print(f"\n  ⚠ 错误: 归一化器文件不存在: {DataConfig.NORMALIZER_PATH}")
-    print(f"  请先运行: python data.py")
-    raise FileNotFoundError(f"归一化器文件不存在: {DataConfig.NORMALIZER_PATH}")
+    if not os.path.isfile(run_normalizer):
+        raise FileNotFoundError(
+            f"run 目录缺少归档归一化器: {run_normalizer}\n"
+            f"  期望文件名: normalizer.pkl（位于所选模型所在的 run 目录）")
+    with open(run_normalizer, 'rb') as f:
+        normalizer_md5 = hashlib.md5(f.read()).hexdigest()
+    print(f"正在加载归一化器（run 归档）: {run_normalizer}  md5={normalizer_md5}")
+    return (FeatureNormalizer.load(run_normalizer),
+            {'path': run_normalizer, 'md5': normalizer_md5})
 
 
 def generate_latest_input(stock_data, file_name, feature_normalizer=None):
@@ -1225,8 +1223,8 @@ def main():
     print(f"\n正在加载数据集...")
 
     # ========== 特征归一化器配置 ==========
-    # 目录即模型：优先用权重所在 run 目录归档的归一化器副本，缺失时才回退全局文件。
-    feature_normalizer = load_feature_normalizer(run_dir)
+    # 目录即模型：只加载权重所在 run 目录归档的副本，缺失直接报错（不回退全局文件）。
+    feature_normalizer, normalizer_info = load_feature_normalizer(run_dir)
 
     train_stock_info, val_stock_info, test_stock_info = load_and_preprocess_data()
 
@@ -1243,6 +1241,7 @@ def main():
         now = datetime.now()
         meta = {
             'model': selected_file,
+            'normalizer': normalizer_info,
             'mode': rs.get('mode'),
             'threshold': float(threshold),
             'max_select_per_day': DataConfig.MAX_SELECT_PER_DAY,

@@ -17,6 +17,7 @@ import copy
 import random
 import csv
 import json
+import hashlib
 import argparse
 import shutil
 from datetime import datetime
@@ -816,19 +817,45 @@ def _market_index_snapshot():
         dates.append(int(v))
     dates.sort()
 
-    info['enabled'] = True
     info['path'] = os.path.relpath(path, _REPO_ROOT)
     info['range'] = [dates[0], dates[-1]] if dates else None
     if not dates:
+        # 空列表在加载端不产生任何剔除，快照不能记「启用」。
+        info['enabled'] = False
         info['coverage_ok'] = False
         info['warning'] = 'market_index.json 为空，没有可用于过滤的日期'
         return info
+    info['enabled'] = True
 
     problems = market_index_coverage_problems(dates)
     if problems:
         info['coverage_ok'] = False
         info['warning'] = '；'.join(problems)
     return info
+
+
+def _load_training_normalizer():
+    """加载训练用归一化器，返回 (实例, 溯源信息)。
+
+    归一化器缺失或损坏必须在创建 run 目录之前失败：否则会留下一个没有任何
+    产物的 out/<label>/，同 label 重跑被「重名拒绝」卡住。
+
+    溯源信息（仓库相对路径 + 完整 md5）写进 config_snapshot.json，run 归档
+    normalizer.pkl 与它对应，复现时可核对。
+    """
+    path = DataConfig.NORMALIZER_PATH
+    if not os.path.isfile(path):
+        print(f"\n⚠ 归一化器文件不存在: {path}")
+        print("请先运行以下命令创建归一化器：")
+        print(f"  python data.py --output-distribution {DataConfig.NORMALIZER_OUTPUT_DISTRIBUTION} "
+              f"--n-quantiles {DataConfig.NORMALIZER_N_QUANTILES}")
+        raise FileNotFoundError(f"归一化器文件不存在: {path}")
+
+    with open(path, 'rb') as f:
+        md5 = hashlib.md5(f.read()).hexdigest()
+    normalizer = FeatureNormalizer.load(path)
+    provenance = {'source': os.path.relpath(path, _REPO_ROOT), 'md5': md5}
+    return normalizer, provenance
 
 
 if __name__ == "__main__":
@@ -858,6 +885,31 @@ if __name__ == "__main__":
     # 获取设备
     device = DeviceConfig.get_device()
 
+    # ===== 启动前置检查（全部早于 create_run_dir）=====
+    # 这些检查不依赖 run 目录；放在目录创建之后，失败会留下空的 out/<label>/，
+    # 同 label 重跑被「重名拒绝」挡住。
+    # 自检校验的是训练所依赖的数据前提（审计范围=训练池、派生状态未过期），
+    # 只需要 DB，不需要 run 目录，也不依赖已加载的数据。
+    _run_selfcheck_before_training()
+
+    # 极端行情过滤输入：格式与覆盖情况在这一步校验（不是创建目录之后才发现）。
+    # 输入（out/market_index.json）是训练的实际输入之一，且会被 market_index.py
+    # 重新生成覆盖：run 目录的 other/ 里留一份当时用的版本。
+    # 「是否生效」同时取决于开关与文件存在，输入日期还必须覆盖训练/验证窗口的
+    # 真实交易日（测试窗口不参与，极端过滤只作用于训练池）。
+    market_info = _market_index_snapshot()
+    market_index_used = market_info['enabled']
+
+    # ========== 特征归一化器配置 ==========
+    # 归一化器缺失/损坏也必须在建目录前失败（见 _load_training_normalizer）。
+    print("\n" + "="*60)
+    print("特征归一化器配置")
+    print(f" 归一化器路径: {DataConfig.NORMALIZER_PATH}")
+    print(f" 输出分布: {DataConfig.NORMALIZER_OUTPUT_DISTRIBUTION}")
+    print(f" 分位数数量: {DataConfig.NORMALIZER_N_QUANTILES}")
+    feature_normalizer, normalizer_info = _load_training_normalizer()
+    print("="*60)
+
     # 创建本次训练的 run 目录（目录即模型：本次 run 的所有产物都落在里面）
     try:
         run_dir = create_run_dir(DataConfig.OUTPUT_DIR, label=args.label)
@@ -866,52 +918,42 @@ if __name__ == "__main__":
         sys.exit(1)
     print(f"  本次训练 run 目录: {run_dir}")
 
-    # 配置快照随 run 落盘：种子与其余配置同地位，论文复现与消融分组只认这份 JSON
-    # 极端行情过滤的输入（out/market_index.json）是训练的实际输入之一，且会被
-    # market_index.py 重新生成覆盖：run 目录的 other/ 里留一份当时用的版本。
-    # 「是否生效」同时取决于开关与文件存在，输入日期还必须覆盖训练/验证窗口的
-    # 真实交易日（测试窗口不参与，极端过滤只作用于训练池）。
-    market_info = _market_index_snapshot()
-    market_index_used = market_info['enabled']
-    snapshot_path = save_config_snapshot(
-        run_dir, label=args.label, seed=DataConfig.RANDOM_SEED,
-        extra={'market_index_used': market_index_used,
-               'market_index': market_info})
-    print(f"  配置快照已保存: {os.path.relpath(snapshot_path, DataConfig.OUTPUT_DIR)}")
-    other_dir = os.path.join(run_dir, 'other')
-    os.makedirs(other_dir, exist_ok=True)
-    if market_index_used:
-        shutil.copy2(DataConfig.MARKET_BREADTH_PATH, os.path.join(other_dir, 'market_index.json'))
-        range_str = (f"日期范围 {market_info['range'][0]}~{market_info['range'][1]}"
-                     if market_info['range'] else "日期范围为空")
-        print(f"  极端行情过滤: 启用（输入已归档到 other/market_index.json，{range_str}）")
-    elif DataConfig.EXCLUDE_EXTREME_MARKET:
-        print("  极端行情过滤: 未启用（market_index.json 不存在，样本整体剔除自动跳过）")
-    else:
-        print("  极端行情过滤: 未启用（EXCLUDE_EXTREME_MARKET=False）")
-    if market_info['warning']:
-        print(f"  [!] 极端行情过滤覆盖范围异常: {market_info['warning']}")
+    # 目录创建后的初始化（配置快照 + 输入归档）。任何一步失败都删掉刚建的目录：
+    # 留下一个没有产物的 run 目录只会让同 label 重跑被重名检查挡住。
+    try:
+        # 配置快照随 run 落盘：种子与其余配置同地位，论文复现与消融分组只认这份 JSON。
+        # market_index 与 normalizer 都记录其实际来源，复现时可核对。
+        snapshot_path = save_config_snapshot(
+            run_dir, label=args.label, seed=DataConfig.RANDOM_SEED,
+            extra={'market_index_used': market_index_used,
+                   'market_index': market_info,
+                   'normalizer': normalizer_info})
+        print(f"  配置快照已保存: {os.path.relpath(snapshot_path, DataConfig.OUTPUT_DIR)}")
+        other_dir = os.path.join(run_dir, 'other')
+        os.makedirs(other_dir, exist_ok=True)
+        if market_index_used:
+            shutil.copy2(DataConfig.MARKET_BREADTH_PATH, os.path.join(other_dir, 'market_index.json'))
+            range_str = (f"日期范围 {market_info['range'][0]}~{market_info['range'][1]}"
+                         if market_info['range'] else "日期范围为空")
+            print(f"  极端行情过滤: 启用（输入已归档到 other/market_index.json，{range_str}）")
+        elif DataConfig.EXCLUDE_EXTREME_MARKET:
+            print("  极端行情过滤: 未启用（market_index.json 不存在，样本整体剔除自动跳过）")
+        else:
+            print("  极端行情过滤: 未启用（EXCLUDE_EXTREME_MARKET=False）")
+        if market_info['warning']:
+            print(f"  [!] 极端行情过滤覆盖范围异常: {market_info['warning']}")
 
-    # ========== 特征归一化器配置 ==========
-    print("\n" + "="*60)
-    print("特征归一化器配置")
-    print(f" 归一化器路径: {DataConfig.NORMALIZER_PATH}")
-    print(f" 输出分布: {DataConfig.NORMALIZER_OUTPUT_DISTRIBUTION}")
-    print(f" 分位数数量: {DataConfig.NORMALIZER_N_QUANTILES}")
-
-    if os.path.exists(DataConfig.NORMALIZER_PATH):
-        feature_normalizer = FeatureNormalizer.load(DataConfig.NORMALIZER_PATH)
         # 归一化器随 run 归档：src/normalizer.pkl 是共享单文件，重新拟合会
         # 覆盖旧文件；每个 run 留一份副本，旧 run 的输入分布才可复现。
         shutil.copy2(DataConfig.NORMALIZER_PATH, os.path.join(run_dir, 'normalizer.pkl'))
-        print(f"  归一化器副本已随 run 归档")
-    else:
-        print(f"\n⚠ 归一化器文件不存在: {DataConfig.NORMALIZER_PATH}")
-        print("请先运行以下命令创建归一化器：")
-        print(f"  python data.py --output-distribution {DataConfig.NORMALIZER_OUTPUT_DISTRIBUTION} --n-quantiles {DataConfig.NORMALIZER_N_QUANTILES}")
-        raise FileNotFoundError(f"归一化器文件不存在: {DataConfig.NORMALIZER_PATH}")
-
-    print("="*60)
+        print("  归一化器副本已随 run 归档")
+    except Exception:
+        try:
+            shutil.rmtree(run_dir)
+            print(f"[启动失败] 已删除未完成初始化的 run 目录: {run_dir}")
+        except OSError as cleanup_err:
+            print(f"[启动失败] 无法删除未完成初始化的 run 目录 {run_dir}: {cleanup_err}")
+        raise
 
     # 加载数据
     train_stock_info, val_stock_info, test_stock_info = load_and_preprocess_data()
@@ -920,12 +962,7 @@ if __name__ == "__main__":
     compute_label_distance_exclusions(train_stock_info)
 
     # 数据质量排除（真错价 / 停牌填充 / 量纲异常附近的样本）
-    #
-    # 在此之前先做自检：审计范围是否等于训练用的池、派生状态是否比源数据旧。
-    # 「顺序很重要」原来是文档里的一句叮嘱（而且那条流水线还漏了复权物化），
-    # 一旦漏跑，下游不会报错、只会拿到过期或残缺的结论 —— 所以把它变成代码。
-    _run_selfcheck_before_training()
-
+    # 数据前提自检已在创建 run 目录前完成，这里只做样本级排除。
     if DataConfig.EXCLUDE_DATA_ISSUE_SAMPLES:
         apply_quality_exclusions(train_stock_info)
     else:

@@ -77,10 +77,10 @@ EquiNet 服务；将来别的项目要用同一份副本数据，也指向这个
 | 划分 | 日期窗口 | 口径 |
 |---|---|---|
 | 训练 | 2016-01-01 ~ 2022-12-31 | 标签窗口为预测日 t 的 T+1 ~ T+3 |
-| 验证 | 2023-01-01 ~ 2025-12-31 | 按日期窗口评估（不再按 split_point），首个预测日 = 窗口起始日当天或其后的第一个交易日 |
-| 测试 | 2026-01-01 ~ 2026-07-31 | 末个预测日比截止日早 3 个交易日：标签窗口不得越过 `TEST_END_DATE`，因此测试窗少 3 个预测日 |
+| 验证 | 2023-01-01 ~ 2025-12-31 | 按日期窗口评估，首个预测日 = 2023-01-03，末个预测日 = 2025-12-25（723 个预测日） |
+| 测试 | 2026-01-01 ~ 2026-07-31 | 按日期窗口评估，首个预测日 = 2026-01-05，末个预测日 = 2026-07-27（135 个预测日） |
 
-上下文为预测日 t 及之前共 45 个交易日；标签只读 t+1 ~ t+3。日期常量定义在 `src/config.py:DataConfig`。
+上下文为预测日 t 及之前共 45 个交易日；标签只读 t+1 ~ t+3。涨停过滤还会读到 t+4（`REQUIRED_LENGTH` 含 1 个 buffer 日），评估窗口的上界按「这整段读取都不越过截止日」计算，因此验证/测试各自末 4 个交易日不产生预测样本。日期常量定义在 `src/config.py:DataConfig`。
 
 ## 数据管理
 
@@ -156,6 +156,8 @@ python src/run.py --begin 2023-03-01          # 容错：2023-03-01 / 2023/03/01
 ```
 
 `--begin` 指定后评估区间变为 `[begin, 最新]`，忽略训练/验证/测试集划分——模型用 begin 之前的历史做上下文，首个预测日恰好落在 begin 当天（无数据泄漏）。区间过长时终端只显示首尾，完整逐日统计导出到所选模型所在的 run 目录 `out/<日期戳>/daily_stats_<时间戳>.json`（与该模型的 `<模型名>_classification.png` 同住一个 run 目录）。
+
+评估只加载所选模型所在 run 目录归档的 `normalizer.pkl`；该文件缺失时直接报错，不借用全局 `src/normalizer.pkl`（它是共享单文件，重新拟合会覆盖，会让旧 run 的输入分布静默改变）。`run.py`、`attn_analysis.py`、`signal_flow.py`、`visualize_attention.py` 都按模型所在目录取归一化器。
 
 > **目录即模型**：每次训练创建独立 run 目录 `out/<label>/`（label 由 `--label` 必填指定，重名拒绝启动），该次训练的模型（`model_loss_*.pth` / `model_ic_*.pth`）、训练日志 CSV、配置快照 `config_snapshot.json`、归档的 `normalizer.pkl` 与 `other/market_index.json`，以及后续评估产物（每日统计 JSON、分类可视化 PNG、看板 HTML）都集中在这个目录里。同一 run 的两个候选模型会成对出现在选择列表中，评估产物按模型命名，互不覆盖。
 
@@ -247,7 +249,7 @@ python src/visualize_attention.py
 ## 项目修改LOG
 
 - 2026.10.1:环境全面升级并锁定版本（Python 3.13→3.12、torch 2.6.0+cu124→2.14.1+cu126、pandas 2.3.2→3.0.6、numpy 2.3.3→2.5.3、scikit-learn 1.7.1→1.9.1）；环境清单拆分为 `environment.yaml`（conda 层）+ `requirements.txt`（pip 层，含 CUDA 源与全部锁版本）；修复 `muon-optimizer` 误装 PyPI 同名包导致优化器缺少 `p.grad is None` 保护与 `reshape` 的问题；本地环境与实验室服务器（RTX 4090）逐包对齐
-- 2026.9.27:数据区间重划（训练 `2016~2022`、验证 `2023~2025`、测试 `2026~最新`），三个区间统一为「首个预测日 = 区间起始日当天」；Transformer 层数 6→4；归一化器随之在训练区间上重新拟合；`create_fixed_evaluation_dataset` 新增 `start_date` / `end_date` 口径，`attn_analysis.py` / `signal_flow.py` 同步改用验证集口径
+- 2026.9.27:数据区间重划（训练 `2016~2022`、验证 `2023~2025`、测试 `2026-01-01~2026-07-31`），三个区间统一为「首个预测日 = 区间起始日当天」；Transformer 层数 6→4；归一化器随之在训练区间上重新拟合；`create_fixed_evaluation_dataset` 新增 `start_date` / `end_date` 口径，`attn_analysis.py` / `signal_flow.py` 同步改用验证集口径
 - 2026.8.31:新增K线形态特征
 - 2026.7.16:将Embedding的几何正则从SIGReg更新为VISReg
 - 2026.6.24:新增极端行情过滤（剔除市场普涨普跌日的噪声标签）与市场宽度工具；评估集支持 `--begin` 全区间回测；新增每日统计导出与 HTML 看板

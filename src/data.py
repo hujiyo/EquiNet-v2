@@ -1063,15 +1063,20 @@ def eval_window_bounds(stock_info_list, start_date, end_date):
     """评估窗口的**预测日**范围。
 
     - 首个预测日：区间内第一个交易日（start_date 当天或其后的第一个交易日）；
-    - 末个预测日：满足 t + FUTURE_DAYS <= end_date 的最后一个交易日，
-      即 times[last_idx - FUTURE_DAYS]（last_idx = 最后一个 <= end_date 的数据下标）。
-      标签窗口读到 t+FUTURE_DAYS，所以末个预测日比 end_date 早 FUTURE_DAYS 个交易日；
-      打印范围必须按预测日口径，否则会比实际评估集多报几天。
+    - 末个预测日：满足整段读取窗口（含涨停过滤多读的 buffer 日）不越过
+      end_date 的最后一个交易日，即 times[last_idx - FUTURE_DAYS - 1]
+      （last_idx = 最后一个 <= end_date 的数据下标）。
+      标签窗口读到 t+FUTURE_DAYS、涨停过滤还会读到 t+FUTURE_DAYS+1，所以末个
+      预测日比 end_date 早 FUTURE_DAYS+1 个交易日；打印范围必须按预测日口径，
+      否则会比实际评估集多报几天。
 
     跨股票取最小首个日、最大末日，用于把「验证集」三个字变成可核对的日期范围。
     """
     check_split_dates()
     future_days = DataConfig.FUTURE_DAYS
+    # 与 create_fixed_evaluation_dataset 同义：0/None = 到数据最新交易日
+    if not end_date:
+        end_date = None
     first = last = None
     for stock_info in stock_info_list:
         times = stock_info.get('times')
@@ -1082,12 +1087,17 @@ def eval_window_bounds(stock_info_list, start_date, end_date):
         if len(after):
             d = int(after[0])
             first = d if first is None else min(first, d)
-        mask = np.where(times <= end_date)[0]
-        if len(mask):
-            pred_idx = int(mask[-1]) - future_days
-            if pred_idx >= 0:
-                d = int(times[pred_idx])
-                last = d if last is None else max(last, d)
+        if end_date is None:
+            last_idx = len(times) - 1
+        else:
+            mask = np.where(times <= end_date)[0]
+            if len(mask) == 0:
+                continue
+            last_idx = int(mask[-1])
+        pred_idx = last_idx - future_days - 1
+        if pred_idx >= 0:
+            d = int(times[pred_idx])
+            last = d if last is None else max(last, d)
     return first, last
 
 def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
@@ -1107,7 +1117,9 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
         start_date: 可选(int YYYYMMDD)。给定后 start_key 被忽略，评估区间的
                     **首个预测日**恰好落在 start_date 当天。
         end_date: 可选(int YYYYMMDD)。给定后 end_key 被忽略，评估区间的
-                  **标签窗口**不越过 end_date：末个预测日 t 满足 t+FUTURE_DAYS <= end_date。
+                  **整段读取窗口**（标签 T+1~T+3 与涨停过滤多读的 buffer 日）
+                  不越过 end_date：末个预测日 t 满足 t+FUTURE_DAYS+1 <= end_date。
+                  0 与 None 等价，表示到数据最新交易日（与 config 的约定一致）。
                   必须与 start_date 语义一致，否则 [start,end] 区间会错位。
 
     ⚠ 口径统一：验证集与测试集都走日期窗口（start_date/end_date），
@@ -1119,6 +1131,10 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
     返回: (inputs, targets, cumulative_returns, day_indices, daily_returns)
     """
     check_split_dates()
+    # 0 与 None 同义：到数据最新交易日。只写 `is not None` 会把 0 当成
+    # 00000101 的具体日期，评估集直接为空；config 里 0 的承诺必须在这里兑现。
+    if not end_date:
+        end_date = None
     context_length = DataConfig.CONTEXT_LENGTH
     future_days = DataConfig.FUTURE_DAYS
     required_length = DataConfig.REQUIRED_LENGTH
@@ -1161,19 +1177,22 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
 
         # ---- 终点 ----
         if end_date is not None:
-            # 语义：**标签窗口也不越过 end_date**。
-            # 预测日下标 t = start_idx + CONTEXT_LENGTH - 1，标签/收益读 t+1 ~ t+FUTURE_DAYS。
-            # 故 t+FUTURE_DAYS <= end_date，即 times[start_idx + CONTEXT_LENGTH - 1 +
-            # FUTURE_DAYS] <= end_date。只约束预测日（t <= end_date）会让窗口末端
-            # FUTURE_DAYS 个预测日的标签读到 end_date 之后的数据，测试集因此不可复现。
-            # 代价：测试窗末端少 FUTURE_DAYS(=3) 个预测日。BUFFER 日（t+FUTURE_DAYS+1）
-            # 只参与涨停判断、不进标签/收益，不纳入本上界，允许比 end_date 晚 1 个交易日。
+            # 语义：**整段读取窗口都不越过 end_date**。
+            # 预测日下标 t = start_idx + CONTEXT_LENGTH - 1，标签/收益读 t+1 ~ t+FUTURE_DAYS；
+            # 涨停过滤还会读到 t+FUTURE_DAYS+1（required_length 含 1 个 buffer 日）。
+            # 故要求 start_idx + required_length - 1 <= end_date，即
+            # start_max = last_idx - required_length + 1（last_idx = 最后一个 <= end_date
+            # 的数据下标）—— 与训练侧 train_end_idx = 截止边界 - required_length 同一口径。
+            # 只约束预测日（t <= end_date）会让窗口末端 FUTURE_DAYS 个预测日的标签读到
+            # end_date 之后，评估集因此不可复现；只约束标签窗口则让涨停过滤读到之后 1 天，
+            # 末样本的保留取决于 end_date 之后第一个交易日。
+            # 代价：测试窗末端少 FUTURE_DAYS+1(=4) 个预测日。
             if times_info is None:
                 continue
             mask_end = np.where(np.asarray(times_info) <= end_date)[0]
             if len(mask_end) == 0:
                 continue
-            start_max = int(mask_end[-1]) - context_length + 1 - future_days
+            start_max = int(mask_end[-1]) - required_length + 1
         elif end_key is not None:
             end_point = stock_info.get(end_key, data_length)
             start_max = min(end_point, data_length) - required_length
@@ -1378,7 +1397,7 @@ def normalize_and_validate_context_window(stock_data, start_idx, context_length,
     验证项：
         1. 基准日（start_idx-1）的 OHLC、VWAP 和 volume 非零
         2. 上下文窗口的 close 和 volume 非零
-        3. 高价过滤：上下文最后一天（预测日）的不复权收盘价不超过
+        3. 高价过滤：上下文最后一天（预测日）的不复权收盘价为有限值且不超过
            DataConfig.MAX_UNADJ_CLOSE_PRICE（默认 40.0）
         4. 涨停过滤：窗口内任何一天涨跌幅不超过 11%
         5. 上下文最后一天涨停过滤（可选，通过 DataConfig 控制）
@@ -1407,7 +1426,7 @@ def normalize_and_validate_context_window(stock_data, start_idx, context_length,
     # 高价过滤：必须用**不复权**收盘价（CLOSE_RAW_IDX），判上下文最后一天（预测日）。
     # CLOSE_IDX 存的是后复权价，它随时间膨胀（复权因子单调递增），
     # 用它判阈值会让越靠近今天的样本被误杀越严重 —— 正好毁掉验证/测试集。
-    # 非有限值（NaN/inf）与旧口径 `<= 阈值` 一样判为无效，不能因为比较为 False 放行。
+    # 非有限值（NaN/inf）同样判为无效：与阈值比较为 False，不能因为这一点放行。
     close_raw_last = input_seq_raw[:, CLOSE_RAW_IDX][-1]
     if (not np.isfinite(close_raw_last)
             or close_raw_last > DataConfig.MAX_UNADJ_CLOSE_PRICE):
@@ -1679,8 +1698,8 @@ def _vectorized_process_stock(stock_info, stock_idx, context_length, future_days
     valid &= np.all(raw_windows[:, :, 5] != 0, axis=1)
     # 高价过滤：用**不复权**收盘价（CLOSE_RAW_IDX）判上下文最后一天（预测日）。
     # CLOSE_IDX 是后复权价，随时间膨胀，用它判定会系统性误杀近年样本。
-    # 非有限值必须并入无效：旧口径 `<= 阈值` 会让 NaN 自然被判无效，若只写
-    # `> 阈值`，NaN 的比较为 False 就会从「无效」悄悄变成「有效」。
+    # 非有限值必须并入无效：NaN 与阈值比较为 False，只写 `> 阈值` 会让 NaN
+    # 从「无效」悄悄变成「有效」。
     close_raw_last = raw_windows[:, -1, CLOSE_RAW_IDX]
     bad_price = (~np.isfinite(close_raw_last)
                  | (close_raw_last > DataConfig.MAX_UNADJ_CLOSE_PRICE))

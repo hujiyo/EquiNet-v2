@@ -15,10 +15,9 @@ from data import (
     load_and_preprocess_data,
     create_fixed_evaluation_dataset,
     eval_window_bounds,
-    FeatureNormalizer,
 )
 from training_utils import create_eval_criterion
-from run import list_available_models, select_model, load_model
+from run import list_available_models, select_model, load_model, load_feature_normalizer
 
 
 def _s2(v):
@@ -171,6 +170,7 @@ def main():
     model_idx = select_model(models)
     selected_file = models[model_idx]
     model_path = os.path.join(DataConfig.OUTPUT_DIR, selected_file)
+    run_dir = os.path.dirname(model_path)
 
     print(f"加载模型: {selected_file}")
     model, metadata = load_model(model_path, device)
@@ -185,10 +185,8 @@ def main():
 
     print(f"架构: {num_layers}层 x {nhead}头")
 
-    if os.path.exists(DataConfig.NORMALIZER_PATH):
-        feature_normalizer = FeatureNormalizer.load(DataConfig.NORMALIZER_PATH)
-    else:
-        raise FileNotFoundError(f"归一化器文件不存在: {DataConfig.NORMALIZER_PATH}")
+    # 目录即模型：归一化器只认所选模型所在 run 目录归档的副本，缺失即报错。
+    feature_normalizer, _ = load_feature_normalizer(run_dir)
 
     print("加载数据集...")
     train_stock_info, val_stock_info, test_stock_info = load_and_preprocess_data()

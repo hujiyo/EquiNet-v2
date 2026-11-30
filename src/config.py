@@ -61,13 +61,14 @@ class DataConfig:
     VAL_START_DATE = 20230101        # 验证集起始日期（含），用于训练时模型选择
     VAL_END_DATE = 20251231          # 验证集截止日期（含）
     TEST_START_DATE = 20260101       # 测试集起始日期（含）
-    TEST_END_DATE = 20260731         # 测试集截止日期（含）；0 或 None = 到数据库最新日期
+    TEST_END_DATE = 20260731         # 测试集截止日期（含）；0 与 None 等价 = 到数据库最新日期
     RANDOM_SEED = 42                 # 随机种子
 
     # ⚠ 测试集窗口不得按结果回选。
-    # 测试集=2026-最新 是数据可用范围决定的（2026-07-31 停更），不是按结果挑的。
-    # 注意：该窗口仅约 136 个预测日，会触发 MIN_EVAL_DAYS 警告——这是已知且接受的
-    # 取舍（验收口径与 2026H1 标定表一致），解读其收益数字时必须带上 ±1.39% 的噪声尺度。
+    # 测试集=2026-01-01~2026-07-31 是数据可用范围决定的（2026-07-31 停更），不是按结果挑的。
+    # 注意：该窗口仅约 135 个预测日（末 4 个交易日因标签与 buffer 窗口不越界而不用），
+    # 会触发 MIN_EVAL_DAYS 警告——这是已知且接受的取舍（验收口径与 2026H1 标定表一致），
+    # 解读其收益数字时必须带上 ±1.39% 的噪声尺度。
 
     # 评估窗口下限（预测日数）。低于此值时，日均超额的标准误（约 ±0.5%）
     # 与要分辨的差异同量级，结论不可信。写进流程而不是文档，见 train.py。
@@ -125,8 +126,8 @@ class DataConfig:
 
     # ========== 高价过滤 ==========
     # 上下文最后一天（预测日）的**不复权**收盘价超过此值，或该值非有限（NaN/inf），
-    # 即丢弃整个窗口。非有限值必须并入无效：旧口径 `<= 阈值` 会把 NaN 判无效，
-    # 只写 `> 阈值` 会让 NaN 的比较为 False 而悄悄变成有效。
+    # 即丢弃整个窗口。非有限值必须并入无效：NaN 与阈值比较的结果为 False，
+    # 只写 `> 阈值` 会把它从「无效」悄悄变成「有效」。
     # 必须用不复权价：后复权价随时间膨胀（复权因子单调递增），按它判会系统性
     # 误杀近年样本。阈值由标量（normalize_and_validate_context_window）与
     # 向量化（_vectorized_process_stock）两条窗口路径共用；加载端会打印
@@ -686,7 +687,8 @@ def print_config_summary():
           f"{DataConfig.TEST_END_DATE if DataConfig.TEST_END_DATE else '最新'}")
     print(f"  上下文长度: {DataConfig.CONTEXT_LENGTH}")
     print(f"  涨停过滤: {'开启' if DataConfig.FILTER_CONTEXT_LAST_DAY_LIMIT_UP else '关闭'}")
-    print(f"  高价过滤: 预测日不复权收盘价 > {DataConfig.MAX_UNADJ_CLOSE_PRICE:g} 丢弃窗口")
+    print(f"  高价过滤: 预测日不复权收盘价 > {DataConfig.MAX_UNADJ_CLOSE_PRICE:g} "
+          f"或非有限(NaN/inf) 丢弃窗口")
     print(f"  极端行情过滤: {'开启' if DataConfig.EXCLUDE_EXTREME_MARKET else '关闭'}"
           f"（双向涨跌比≥{DataConfig.EXTREME_UP_DOWN_RATIO:g}，普涨/普跌）")
     print(f"  评估批处理大小: {DataConfig.EVAL_BATCH_SIZE}")

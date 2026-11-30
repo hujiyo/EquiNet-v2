@@ -412,9 +412,9 @@ python -m equinet_data_manager.adjust_factor --fetch --only-missing   # 断点�
    - 价格列以**原列名**别名取出（`open_adj AS open` …），下游索引不用改
    - 末尾追加 `sd.close AS close_raw`（`CLOSE_RAW_IDX` = 15），供高价过滤使用
 2. **两处绝对价格过滤统一用不复权价与配置常量**（下标用具名常量，阈值取
-   `DataConfig.MAX_UNADJ_CLOSE_PRICE`，按预测日 = 上下文最后一天判定）
-   - `src/data.py` `normalize_and_validate_context_window`：`input_seq_raw[:, CLOSE_RAW_IDX][-1] > DataConfig.MAX_UNADJ_CLOSE_PRICE`
-   - `src/data.py` `_vectorized_process_stock`：`raw_windows[:, -1, CLOSE_RAW_IDX] > DataConfig.MAX_UNADJ_CLOSE_PRICE`
+   `DataConfig.MAX_UNADJ_CLOSE_PRICE`，按预测日 = 上下文最后一天判定；收盘价非有限（NaN/inf）或超过阈值都丢弃窗口）
+   - `src/data.py` `normalize_and_validate_context_window`：`close_raw = input_seq_raw[:, CLOSE_RAW_IDX][-1]`，当 `not np.isfinite(close_raw) or close_raw > DataConfig.MAX_UNADJ_CLOSE_PRICE` 时返回 `None`
+   - `src/data.py` `_vectorized_process_stock`：`bad_price = ~np.isfinite(raw_windows[:, -1, CLOSE_RAW_IDX]) | (raw_windows[:, -1, CLOSE_RAW_IDX] > DataConfig.MAX_UNADJ_CLOSE_PRICE)`
    - 训练池与评估集加载时打印被丢弃的候选窗口数与其中正样本数
 3. **9 个衍生特征已在后复权价上重算**
    - `features.py:compute_features_for_stock(..., price_col='close_adj')`
