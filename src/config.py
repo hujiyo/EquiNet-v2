@@ -291,6 +291,8 @@ class TrainingConfig:
 
     OPEN_EARLY_STOPPING = True        # 是否开启早停机制
 
+    RECORD_SNAPSHOTS = False          # 研究用：逐轮录制权重与全量 logits（耗时、占磁盘）
+
     @staticmethod
     def get_base_lr():
         """优化器的基准学习率 = 学习率调度的最大学习率"""
@@ -672,6 +674,7 @@ def print_config_summary():
           f"{TrainingConfig.LR_PEAK:g}→{TrainingConfig.LR_FINAL:g}"
           f"（{TrainingConfig.LR_DECAY_SHAPE}）")
     print(f"  早停: {'开启' if TrainingConfig.OPEN_EARLY_STOPPING else '关闭'}")
+    print(f"  快照录制: {'开启（每轮落盘权重与全量 logits）' if TrainingConfig.RECORD_SNAPSHOTS else '关闭'}")
     print(f"  训练模式: 单阶段端到端 (Embedding 不冻结)")
     print(f"  Embedding 学习率比例: {RegularizationConfig.EMBED_LR_RATIO}")
     print(f"  VISReg: λ={RegularizationConfig.VISREG_MAIN_WEIGHT}, "

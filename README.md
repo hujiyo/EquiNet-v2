@@ -232,6 +232,23 @@ ep29 - 第 29 轮
    python src/run.py
    ```
 
+   研究用开关（默认关闭，关闭时训练行为不变）：
+
+   ```bash
+   python src/train.py --label snap60 --record-snapshots
+   python src/train.py --label snap60 --record-snapshots --no-early-stopping   # 跑满 EPOCHS 轮
+   ```
+
+   `--record-snapshots` 等价于 `TrainingConfig.RECORD_SNAPSHOTS = True`，每轮把权重与该轮
+   全样本 logits 落到 run 目录的 `snapshots/`：
+
+   - `train_logits/`：训练池原始 logits（float16），行序与 `index.npz` 的训练池数组一致；
+   - `val_logits/`：验证集原始 logits（float16），行序与 `index.npz` 的 `val_kept_index` 一致；
+   - `sampled_indices/`：该轮进 batch 的池索引（时间顺序采样时不落盘）；
+   - `epoch_XXX.pth`：该轮权重；`index.npz` / `epochs.csv` / `meta.json`：样本身份、逐轮指标、说明。
+
+   代价是每轮多一次训练池全量前向，以及约 4.6MB 权重 + 4.6MB 训练池 logits（60 轮约 0.8GB）。
+
    run 目录即 `out/<label>/`（重名拒绝启动——同名实验要么换标签，要么删旧目录）。
    有价值的 run 整体搬去自己的归档目录，无用的直接删。启动时间、种子、git 版本、
    各配置类取值、极端行情过滤是否启用，全部记录在 run 目录的

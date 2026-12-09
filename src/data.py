@@ -1102,7 +1102,8 @@ def eval_window_bounds(stock_info_list, start_date, end_date):
 
 def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
                                      start_key='test_split_point', end_key=None,
-                                     start_date=None, end_date=None):
+                                     start_date=None, end_date=None,
+                                     return_keys=False):
     """
     创建固定评估数据集（向量化批处理）
 
@@ -1121,6 +1122,7 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
                   不越过 end_date：末个预测日 t 满足 t+FUTURE_DAYS+1 <= end_date。
                   0 与 None 等价，表示到数据最新交易日（与 config 的约定一致）。
                   必须与 start_date 语义一致，否则 [start,end] 区间会错位。
+        return_keys: True 时额外返回每个样本的 (stock_idx, start_idx)，顺序与输入数组一致。
 
     ⚠ 口径统一：验证集与测试集都走日期窗口（start_date/end_date），
       首个预测日 = 区间起始日当天（或其后的第一个交易日）。
@@ -1128,7 +1130,8 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
       约 CONTEXT_LENGTH 个交易日，窗口整体后移；该分支现在只作为未给日期时的
       兼容路径保留。
 
-    返回: (inputs, targets, cumulative_returns, day_indices, daily_returns)
+    返回: (inputs, targets, cumulative_returns, day_indices, daily_returns,
+          tradeable_mask[, keys])
     """
     check_split_dates()
     # 0 与 None 同义：到数据最新交易日。只写 `is not None` 会把 0 当成
@@ -1149,6 +1152,7 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
     eval_day_indices = []
     eval_daily_returns = []
     eval_tradeable_masks = []
+    eval_keys = [] if return_keys else None
     price_stats = {'windows': 0, 'price_filter_windows': 0,
                    'price_filter_positives': 0}
 
@@ -1224,6 +1228,8 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
         # 计算 day_index（predict_day - split_point）
         for _, start_idx in keys:
             eval_day_indices.append(start_idx + context_length - split_point)
+        if return_keys:
+            eval_keys.extend(keys)
 
         # daily_returns：从向量化批处理中收集逐样本的逐日收益
         eval_daily_returns.extend(daily_rets)
@@ -1262,6 +1268,8 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
             eval_tradeable_mask_array = eval_tradeable_mask_array[finite_mask]
             eval_day_indices = [d for d, m in zip(eval_day_indices, finite_mask) if m]
             eval_daily_returns = [r for r, m in zip(eval_daily_returns, finite_mask) if m]
+            if return_keys:
+                eval_keys = [k for k, m in zip(eval_keys, finite_mask) if m]
 
     total_candidates = price_stats['windows']
     dropped = price_stats['price_filter_windows']
@@ -1271,9 +1279,12 @@ def create_fixed_evaluation_dataset(test_stock_info, feature_normalizer=None,
           f"丢弃 {dropped}/{total_candidates} 个候选窗口（{pct:.1f}%），"
           f"其中正样本 {price_stats['price_filter_positives']} 个")
 
-    return (eval_inputs_array, eval_targets_array,
-            eval_returns_array, np.asarray(eval_day_indices),
-            eval_daily_returns, eval_tradeable_mask_array)
+    result = (eval_inputs_array, eval_targets_array,
+              eval_returns_array, np.asarray(eval_day_indices),
+              eval_daily_returns, eval_tradeable_mask_array)
+    if return_keys:
+        return result + (eval_keys,)
+    return result
 
 def create_recent_days_dataset(test_stock_info, feature_normalizer=None, max_days=15):
     """
@@ -1635,8 +1646,8 @@ def _vectorized_process_stock(stock_info, stock_idx, context_length, future_days
         compute_returns: 是否计算累计收益（默认 True）
         start_min_override: 覆盖默认的采样起始范围（用于评估集等非训练场景）
         start_max_override: 覆盖默认的采样截止范围
-        compute_keys: 是否构建 (stock_idx, start_idx) 键列表（仅时间顺序采样
-            消费，random 策略/采样模式下传 False 省去百万级 tuple 构建）
+        compute_keys: 是否构建 (stock_idx, start_idx) 键列表（temporal 采样与快照录制
+            需要，其余场景传 False 省去百万级 tuple 构建）
         return_daily_returns: 是否物化变长逐日收益列表（评估集需要；
             训练池等只消费累计收益的场景传 False，省去逐样本列表构建）
         filter_stats: 可选的累计统计字典（由调用方跨股票聚合）。传 None 不计。
@@ -2146,11 +2157,15 @@ def fit_feature_normalizer(output_path=None):
 
     return normalizer
 
-def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool_size=None):
+def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool_size=None,
+                             collect_keys=False):
     """
     预计算所有合法训练样本，一次性完成验证+粗归一化+标签+收益率+细归一化
 
     使用向量化批处理替代逐样本 Python 循环，每只股票的所有窗口一次性处理。
+
+    Args:
+        collect_keys: True 时额外返回池样本的 (stock_idx, start_idx) 列表（百万级，按需开启）。
 
     Returns:
         正常模式 (max_pool_size=None):
@@ -2160,10 +2175,12 @@ def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool
             pos_indices: [M] int 正样本在 all_inputs 中的索引
             neg_indices: [K] int 负样本在 all_inputs 中的索引
             sample_key_to_pool_idx: dict  (stock_idx, start_idx) -> pool_index 映射
+            pool_keys: list[(stock_idx, start_idx)]，仅 collect_keys=True 时返回
         采样模式 (max_pool_size is not None):
             all_inputs: [M, 18] float32 归一化后的 K 线（展平采样，无时间维度）
             all_targets / all_returns / pos_indices / neg_indices: None
             sample_key_to_pool_idx: {} (空 dict，展平后不再对应)
+            pool_keys: [] （采样模式无池索引）
 
     过滤：受 DataConfig.FILTER_LIMIT_UP_OPEN 控制，开启时排除 T+1 开盘涨停的
     不可交易样本（评估阶段在 create_fixed_evaluation_dataset 中始终过滤，不受此开关控制）。
@@ -2175,6 +2192,7 @@ def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool
     all_targets = []
     all_returns = []
     sample_key_to_pool_idx = {}
+    all_pool_keys = [] if collect_keys else None
     total_samples = 0
     price_stats = {'windows': 0, 'price_filter_windows': 0,
                    'price_filter_positives': 0}
@@ -2197,7 +2215,9 @@ def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool
     sampling_mode = max_pool_size is not None
     # (stock_idx, start_idx)->pool_index 映射仅时间顺序采样策略消费；
     # random 策略下百万级 tuple+dict 构建占数秒与数百MB内存，纯浪费
-    need_keys = (not sampling_mode) and DataConfig.SAMPLING_STRATEGY == 'temporal'
+    need_keys = (not sampling_mode) and (
+        DataConfig.SAMPLING_STRATEGY == 'temporal' or collect_keys)
+    need_key_map = (not sampling_mode) and DataConfig.SAMPLING_STRATEGY == 'temporal'  # 只服务 temporal 采样器
 
     for stock_idx, stock_info in enumerate(train_stock_info):
         result = _vectorized_process_stock(
@@ -2231,14 +2251,18 @@ def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool
         base_idx = total_samples
         total_samples += len(inputs)
 
+        if collect_keys:
+            all_pool_keys.extend(keys)
+
         # 采样模式：逐股票归一化（采样后展平为2D，无法用3D的transform_batch归一化）
         if max_pool_size is not None and feature_normalizer is not None:
             inputs = feature_normalizer.transform_batch(inputs)
         all_inputs.append(inputs)
         all_targets.append(targets)
         all_returns.append(returns_arr)
-        for i, key in enumerate(keys):
-            sample_key_to_pool_idx[key] = base_idx + i
+        if need_key_map:
+            for i, key in enumerate(keys):
+                sample_key_to_pool_idx[key] = base_idx + i
 
     total_candidates = price_stats['windows']
     dropped = price_stats['price_filter_windows']
@@ -2307,6 +2331,9 @@ def precompute_training_pool(train_stock_info, feature_normalizer=None, max_pool
               f"(正样本 {len(pos_indices)}, 负样本 {len(neg_indices)})，"
               f"耗时 {elapsed:.1f}s，占用 {mem_mb:.0f}MB")
 
+    if collect_keys:
+        return (all_inputs, all_targets, all_returns, pos_indices, neg_indices,
+                sample_key_to_pool_idx, all_pool_keys)
     return all_inputs, all_targets, all_returns, pos_indices, neg_indices, sample_key_to_pool_idx
 
 def sample_temporal_from_pool(sampler, train_stock_info,
@@ -2420,7 +2447,8 @@ def sample_temporal_from_pool(sampler, train_stock_info,
 
 def sample_from_pool(all_inputs, all_targets, all_returns,
                      pos_indices, neg_indices,
-                     batch_size, batches_per_epoch, rng):
+                     batch_size, batches_per_epoch, rng,
+                     return_indices=False):
     """
     从预计算样本池中按 25% 正样本比例采样一个 epoch 的数据
 
@@ -2433,11 +2461,13 @@ def sample_from_pool(all_inputs, all_targets, all_returns,
         batch_size: 批次大小
         batches_per_epoch: 每 epoch 批次数
         rng: random.Random 实例
+        return_indices: True 时额外返回实际取到的池索引
 
     Returns:
         epoch_inputs: [batches_per_epoch * batch_size, context_length, 8]
         epoch_targets: [batches_per_epoch * batch_size]
         epoch_returns: [batches_per_epoch * batch_size]
+        epoch_pool_indices: [batches_per_epoch * batch_size]，仅 return_indices=True
     """
     pos_quota = max(1, int(batch_size * DataConfig.POSITIVE_RATIO))
     neg_quota = batch_size - pos_quota
@@ -2462,6 +2492,7 @@ def sample_from_pool(all_inputs, all_targets, all_returns,
     epoch_inputs = np.empty((total_samples, *all_inputs.shape[1:]), dtype=all_inputs.dtype)
     epoch_targets = np.empty(total_samples, dtype=all_targets.dtype)
     epoch_returns = np.empty(total_samples, dtype=all_returns.dtype)
+    epoch_pool_indices = np.empty(total_samples, dtype=np.int64) if return_indices else None
 
     for i in range(batches_per_epoch):
         offset = i * batch_size
@@ -2475,7 +2506,11 @@ def sample_from_pool(all_inputs, all_targets, all_returns,
         epoch_inputs[offset:offset + batch_size] = all_inputs[batch_idx]
         epoch_targets[offset:offset + batch_size] = all_targets[batch_idx]
         epoch_returns[offset:offset + batch_size] = all_returns[batch_idx]
+        if return_indices:
+            epoch_pool_indices[offset:offset + batch_size] = batch_idx
 
+    if return_indices:
+        return epoch_inputs, epoch_targets, epoch_returns, epoch_pool_indices
     return epoch_inputs, epoch_targets, epoch_returns
 
 def main():

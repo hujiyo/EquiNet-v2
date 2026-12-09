@@ -456,7 +456,7 @@ def daily_discriminative_stats(all_preds, all_targets, all_returns, day_indices,
 def evaluate_model(model, eval_inputs, eval_targets, eval_cumulative_returns,
                    device, batch_size=DataConfig.EVAL_BATCH_SIZE, model_name="", eval_day_indices=None, top_n_per_day=None, eval_daily_returns=None,
                    criterion=None, enable_portfolio_simulation=False, tradeable_mask=None,
-                   predict_fn=None):
+                   predict_fn=None, collect_logits=False):
     """
     模型评估函数
     涨停样本已在向量化批处理中过滤，无需再次过滤
@@ -465,6 +465,7 @@ def evaluate_model(model, eval_inputs, eval_targets, eval_cumulative_returns,
         predict_fn: 可选的自定义推理函数 (model, eval_inputs, device) -> preds(np.ndarray)。
                     提供时（如 MC Dropout 推理）预测由它完成，损失仍用 eval 模式确定性前向计算；
                     为 None 时走默认单次前向推理。
+        collect_logits: True 时把 sigmoid 前的原始 logits 放进 stats['all_logits']。
 
     返回统计字典，包含：
         auc：AUC得分
@@ -479,11 +480,14 @@ def evaluate_model(model, eval_inputs, eval_targets, eval_cumulative_returns,
         realistic_stats：实战收益率统计（如果提供了eval_day_indices）
         test_loss：测试集损失（如果提供了criterion）
     """
+    if collect_logits and predict_fn is not None:
+        raise ValueError('collect_logits 仅支持默认推理路径，不能与 predict_fn 同时使用')
+
     model.eval()
 
     num_samples = len(eval_inputs)
     if num_samples == 0:
-        return {
+        stats = {
             'auc': 0.5, 'top_return': 0.0, 'daily_top_return': None, 'top_count': 0, 'top_threshold': 0.0,
             'high_conf_count': 0, 'low_conf_count': 0, 'pred_mean': 0.0,
             'pred_std': 0.0, 'filtered_count': 0, 'realistic_stats': None,
@@ -491,8 +495,12 @@ def evaluate_model(model, eval_inputs, eval_targets, eval_cumulative_returns,
             'daily_auc': float('nan'), 'ic_mean': float('nan'), 'icir': float('nan'),
             'ic_t': float('nan'), 'daily_precision': float('nan'), 'eval_days': 0,
         }
+        if collect_logits:
+            stats['all_logits'] = None
+        return stats
 
     all_preds = []
+    all_logits = [] if collect_logits else None
     total_loss = 0.0
     num_batches = (num_samples + batch_size - 1) // batch_size
     amp_ctx = _get_amp_context(device)
@@ -527,6 +535,8 @@ def evaluate_model(model, eval_inputs, eval_targets, eval_cumulative_returns,
                 logits = logits.float()
                 scores = torch.sigmoid(logits)
                 all_preds.append(scores.cpu().numpy().flatten())
+                if all_logits is not None:
+                    all_logits.append(logits.cpu().numpy().flatten())
 
                 if criterion is not None:
                     batch_targets = torch.tensor(eval_targets[start_idx:end_idx], dtype=torch.float32, device=device)
@@ -537,6 +547,8 @@ def evaluate_model(model, eval_inputs, eval_targets, eval_cumulative_returns,
                 del batch_inputs, logits
 
         all_preds = np.concatenate(all_preds)
+        if all_logits is not None:
+            all_logits = np.concatenate(all_logits)
     all_targets = np.array(eval_targets)
     all_returns = np.array(eval_cumulative_returns)
 
@@ -545,6 +557,8 @@ def evaluate_model(model, eval_inputs, eval_targets, eval_cumulative_returns,
     if tradeable_mask is not None and not np.all(tradeable_mask):
         filtered_count = int(np.sum(~tradeable_mask))
         all_preds = all_preds[tradeable_mask]
+        if all_logits is not None:
+            all_logits = all_logits[tradeable_mask]
         all_targets = all_targets[tradeable_mask]
         all_returns = all_returns[tradeable_mask]
         if eval_day_indices is not None:
@@ -666,6 +680,8 @@ def evaluate_model(model, eval_inputs, eval_targets, eval_cumulative_returns,
         stats['portfolio_stats'] = None
 
     stats['all_preds'] = all_preds
+    if collect_logits:
+        stats['all_logits'] = all_logits
     stats['all_targets'] = all_targets
     return stats
 

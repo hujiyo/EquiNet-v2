@@ -20,6 +20,7 @@ import json
 import hashlib
 import argparse
 import shutil
+import time
 from datetime import datetime
 from config import (TrainingConfig,DataConfig,DeviceConfig,print_config_summary,LossConfig,RegularizationConfig)
 
@@ -53,6 +54,11 @@ from training_utils import (
     create_run_dir,
     save_config_snapshot,
 )
+from snapshot_recorder import (
+    SnapshotRecorder,
+    build_index_payload,
+    score_logits,
+)
 
 def train(model, train_stock_info, val_stock_info, test_stock_info,
           epochs=TrainingConfig.EPOCHS,
@@ -61,7 +67,8 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
           micro_batch_size=TrainingConfig.MICRO_BATCH_SIZE,
           batches_per_epoch=TrainingConfig.BATCHES_PER_EPOCH,
           feature_normalizer=None,
-          run_dir=None):
+          run_dir=None,
+          record_snapshots=None):
     """
     模型训练函数
 
@@ -80,9 +87,14 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
         run_dir: 本次训练的 run 目录（create_run_dir 创建）。所有训练产物
                  （model_loss/model_realistic 的 .pth、epoch_returns CSV）
                  都落在该目录内；None 时兜底到 DataConfig.OUTPUT_DIR。
+        record_snapshots: None 时取 TrainingConfig.RECORD_SNAPSHOTS；开启后每轮落盘 logits 与权重
+                 （见 snapshot_recorder.py）。
     """
     # run 目录：None 时兜底到顶层输出目录（正常路径由 __main__ 用 create_run_dir 创建）
     run_dir = run_dir or DataConfig.OUTPUT_DIR
+
+    if record_snapshots is None:
+        record_snapshots = TrainingConfig.RECORD_SNAPSHOTS
 
     print("\n" + "="*60)
     print("模型训练")
@@ -95,16 +107,24 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
 
     # 创建验证集评估数据集（训练时用于模型选择）
     has_val = len(val_stock_info) > 0
+    if record_snapshots and not has_val:
+        raise ValueError('record_snapshots 需要验证集：逐轮打分不能落到测试集上')
+    eval_keys = None
     if has_val:
         print("创建验证集评估数据集...")
         # 与测试集写法一致，走日期窗口：首个预测日 = VAL_START_DATE 当天（或其后的
         # 第一个交易日），末个预测日不晚于 VAL_END_DATE。旧的 start_key/end_key 口径
         # 从 val_split_point 起，首个预测日会比 VAL_START_DATE 晚约 CONTEXT_LENGTH 个
         # 交易日，选模窗口与 README 声明的「首个预测日 = 区间起始日」不符。
-        eval_inputs, eval_targets, eval_cumulative_returns, eval_day_indices, eval_daily_returns, eval_tradeable_mask = create_fixed_evaluation_dataset(
+        eval_bundle = create_fixed_evaluation_dataset(
             val_stock_info, feature_normalizer,
-            start_date=DataConfig.VAL_START_DATE, end_date=DataConfig.VAL_END_DATE
+            start_date=DataConfig.VAL_START_DATE, end_date=DataConfig.VAL_END_DATE,
+            return_keys=record_snapshots,
         )
+        if record_snapshots:
+            eval_inputs, eval_targets, eval_cumulative_returns, eval_day_indices, eval_daily_returns, eval_tradeable_mask, eval_keys = eval_bundle
+        else:
+            eval_inputs, eval_targets, eval_cumulative_returns, eval_day_indices, eval_daily_returns, eval_tradeable_mask = eval_bundle
         print(f"  验证集样本数: {len(eval_inputs)}")
     else:
         print("⚠ 无验证集数据，使用测试集进行模型选择（不推荐）")
@@ -223,9 +243,45 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
 
     # 预计算所有训练样本（验证+归一化+标签+收益率只做一次，后续epoch只做数组索引）
     train_rng = random.Random(DataConfig.RANDOM_SEED)
-    pool_inputs, pool_targets, pool_returns, pos_indices, neg_indices, sample_key_map = precompute_training_pool(
-        train_stock_info, feature_normalizer
+    pool_result = precompute_training_pool(
+        train_stock_info, feature_normalizer, collect_keys=record_snapshots
     )
+    if record_snapshots:
+        (pool_inputs, pool_targets, pool_returns, pos_indices, neg_indices,
+         sample_key_map, pool_keys) = pool_result
+    else:
+        pool_inputs, pool_targets, pool_returns, pos_indices, neg_indices, sample_key_map = pool_result
+        pool_keys = None
+
+    # 索引先落盘，保证打分矩阵与样本一一对应
+    recorder = None
+    if record_snapshots:
+        index_payload = build_index_payload(
+            train_stock_info=train_stock_info,
+            train_keys=pool_keys,
+            pool_targets=pool_targets,
+            pool_returns=pool_returns,
+            val_stock_info=val_stock_info,
+            val_keys=eval_keys,
+            val_targets=eval_targets,
+            val_returns=eval_cumulative_returns,
+            val_day_indices=eval_day_indices,
+            val_tradeable_mask=eval_tradeable_mask,
+        )
+        recorder = SnapshotRecorder(
+            run_dir, epochs,
+            index_payload=index_payload,
+            meta={
+                'record_snapshots': True,
+                'sampling_strategy': DataConfig.SAMPLING_STRATEGY,
+                'train_pool_size': int(len(pool_targets)),
+                'val_size_raw': int(len(eval_targets)),
+                'note': 'logits 为 sigmoid 前的原始输出；训练池行按 index.npz 数组顺序，'
+                        '验证集行按 val_kept_index；每轮打分使用该轮结束时的权重。',
+            },
+        )
+        print(f"  快照记录已启用: {recorder.dir}")
+        del index_payload, pool_keys, eval_keys
 
     # VISReg 辅助池：把 [N, 45, 18] 展平成 [N*45, 18] 的视图，
     # 每步随机取若干单日向量。这里取的是“某一天长什么样”的边际样本，
@@ -255,6 +311,7 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
     step_writer.writerow(['step', 'epoch', 'lr', 'train_loss', 'visreg', 'embed_z_std'])
 
     for epoch in range(epochs):
+        epoch_t0 = time.time()
         model.train()
 
         # 更新损失函数的epoch信息（控制Pairwise warmup）
@@ -288,11 +345,17 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
         effective_batch = micro_batch_size * accum
 
         # 从预计算池中采样
+        sampled_epoch_idx = None
         if use_temporal:
             epoch_inputs, epoch_targets, epoch_cum_returns = sample_temporal_from_pool(
                 temporal_sampler, train_stock_info,
                 pool_inputs, pool_targets, pool_returns, sample_key_map,
                 effective_batch, batches_per_epoch
+            )
+        elif record_snapshots:
+            epoch_inputs, epoch_targets, epoch_cum_returns, sampled_epoch_idx = sample_from_pool(
+                pool_inputs, pool_targets, pool_returns, pos_indices, neg_indices,
+                effective_batch, batches_per_epoch, train_rng, return_indices=True
             )
         else:
             epoch_inputs, epoch_targets, epoch_cum_returns = sample_from_pool(
@@ -408,7 +471,8 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
             eval_day_indices=eval_day_indices,
             eval_daily_returns=eval_daily_returns,
             criterion=eval_criterion,
-            tradeable_mask=eval_tradeable_mask
+            tradeable_mask=eval_tradeable_mask,
+            collect_logits=record_snapshots
         )
 
         # 计算训练集平均损失
@@ -485,6 +549,42 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
 
         print_dispersion_sparkline(stats.get('all_preds', []), epoch_returns, all_targets=stats.get('all_targets'))
 
+        # 该轮权重打分落盘；放在早停检查之前，早停那一轮也留完整记录
+        if recorder is not None:
+            score_t0 = time.time()
+            train_logits = score_logits(model, pool_inputs, device)
+            val_logits = stats.get('all_logits')
+            if val_logits is None:
+                raise RuntimeError('验证集 logits 缺失：evaluate_model 未返回 all_logits')
+            recorder.record_epoch(
+                epoch + 1,
+                train_logits=train_logits,
+                val_logits=val_logits,
+                sampled_indices=sampled_epoch_idx,
+                row={
+                    'epoch': epoch + 1,
+                    'global_step': global_step,
+                    'lr': f'{lr_scheduler.get_last_lr()[0]:.6e}',
+                    'train_loss': f'{avg_loss:.6f}',
+                    'val_loss': f'{val_loss:.6f}',
+                    'auc': f'{stats["auc"]:.4f}',
+                    'daily_auc': _fmt_or_na(stats.get('daily_auc'), '{:.4f}', ''),
+                    'ic_mean': _fmt_or_na(stats.get('ic_mean'), '{:+.4f}', ''),
+                    'train_logit_mean': f'{train_logits.mean():+.5f}',
+                    'train_logit_std': f'{train_logits.std():.5f}',
+                    'val_logit_mean': f'{np.mean(val_logits):+.5f}',
+                    'val_logit_std': f'{np.std(val_logits):.5f}',
+                    'seconds': f'{time.time() - epoch_t0:.2f}',
+                    'score_seconds': f'{time.time() - score_t0:.2f}',
+                },
+            )
+            recorder.save_checkpoint(
+                epoch + 1, model,
+                {'global_step': global_step, 'val_loss': val_loss,
+                 'lr': lr_scheduler.get_last_lr()[0]},
+            )
+            print(f'         快照已落盘: ep{epoch + 1:03d}（训练池打分 {time.time() - score_t0:.1f}s）')
+
         # 早停检测（基于验证集指标）
         improved, improve_reason = early_stopping.check_improve(
             avg_loss=val_loss,
@@ -555,6 +655,10 @@ def train(model, train_stock_info, val_stock_info, test_stock_info,
 
     step_csv.close()
     print(f"✓ 逐步指标已保存: {os.path.relpath(step_csv_path, DataConfig.OUTPUT_DIR)}")
+
+    # 先收尾快照：终评失败不影响已落盘的逐轮数据
+    if recorder is not None:
+        recorder.finalize()
 
     # ========== 最终测试集评估 → 保存模型 ==========
     print("\n" + "=" * 60)
@@ -867,7 +971,16 @@ if __name__ == "__main__":
     parser.add_argument('--seed', type=int, default=None,
                         help='随机种子（默认用 DataConfig.RANDOM_SEED）；'
                              '与其他配置同地位，只记录在 config_snapshot.json，不影响目录')
+    parser.add_argument('--record-snapshots', action='store_true',
+                        help='每轮记录训练池/验证集 logits 与 state_dict 到 out/<label>/snapshots/'
+                             '（研究用，明显增加评估时间与磁盘占用）')
+    parser.add_argument('--no-early-stopping', action='store_true',
+                        help='关闭早停，跑满 EPOCHS 轮（研究快照轨迹时用）')
     args = parser.parse_args()
+    if args.record_snapshots:
+        TrainingConfig.RECORD_SNAPSHOTS = True
+    if args.no_early_stopping:
+        TrainingConfig.OPEN_EARLY_STOPPING = False
     if args.seed is not None:
         DataConfig.RANDOM_SEED = args.seed
 
@@ -927,7 +1040,8 @@ if __name__ == "__main__":
             run_dir, label=args.label, seed=DataConfig.RANDOM_SEED,
             extra={'market_index_used': market_index_used,
                    'market_index': market_info,
-                   'normalizer': normalizer_info})
+                   'normalizer': normalizer_info,
+                   'record_snapshots': bool(TrainingConfig.RECORD_SNAPSHOTS)})
         print(f"  配置快照已保存: {os.path.relpath(snapshot_path, DataConfig.OUTPUT_DIR)}")
         other_dir = os.path.join(run_dir, 'other')
         os.makedirs(other_dir, exist_ok=True)
@@ -987,6 +1101,7 @@ if __name__ == "__main__":
         device=device,
         feature_normalizer=feature_normalizer,
         run_dir=run_dir,
+        record_snapshots=TrainingConfig.RECORD_SNAPSHOTS,
     )
 
     print(f"\n最终结果:")
