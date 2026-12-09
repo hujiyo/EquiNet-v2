@@ -366,10 +366,9 @@ def create_model(input_dim=None, d_model=ModelConfig.D_MODEL,
         seq_len=seq_len,
     )
 
-    # 输出层初始化：小 gain 防止 sigmoid 饱和，bias 设为先验 logit
+    # 输出层初始化：bias 对齐损失函数的中性先验
     nn.init.xavier_uniform_(model.output_projection.weight, gain=ModelConfig.OUTPUT_LAYER_GAIN)
-    # sigmoid(logit(prior)) = prior, 先验≈0.25 → bias = log(0.25/0.75) ≈ -1.1
-    prior = 0.25
+    prior = 0.5
     model.output_projection.bias.data.fill_(math.log(prior / (1.0 - prior)))
 
     # FFN-Embedding 输出尺度校准：使初始逐维 std = TARGET_STD，与位置编码一致

@@ -230,11 +230,10 @@ class ModelConfig:
     # - nn.Embedding: 正态分布 N(0,1)
     # - 所有层 bias=False（LLaMA/MiniMind/DeepSeek 均不使用 bias）
 
-    # 输出层参数（当代最佳实践：避免sigmoid饱和）
-    # - 输出层使用sigmoid，如果logits范围太大会导致饱和、梯度消失
-    # - 目标值在[0,1]范围，初始输出应接近先验概率
-    # - gain=0.1: 很小范围 (±0.06), 让初始预测logits接近0
-    # - bias初始化为 log(prior/(1-prior))，prior≈0.25 → bias≈-1.1
+    # 输出层使用sigmoid，如果logits范围太大会导致饱和、梯度消失
+    # 目标值在[0,1]范围，初始输出应接近损失函数的中性先验
+    # bias初始化为 log(prior/(1-prior))，prior=0.5 → bias=0：
+    # 平衡损失把正负两类损失质量拉平，中性先验是 0.5
     OUTPUT_LAYER_GAIN = 0.1          # 输出层权重初始化增益（xavier_uniform的gain参数）
 
 # ==================== 表示正则参数 ====================
