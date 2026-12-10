@@ -90,16 +90,13 @@ class DataConfig:
     LIMIT_THRESHOLD = 0.095          # 涨跌停判断阈值（9.5%，覆盖普通板±10%）
     LIMIT_CHECK_MODE = 'ohlc'        # 'simple': 仅看涨跌幅 | 'ohlc': 通过OHLC判断是否开板
 
-    # T+1开盘涨停过滤开关
-    # 开盘即封死涨停价，散户/程序实际无法买入，是"不可交易"样本。
-    # True: 训练样本排除这些样本，评估阶段始终排除（不受此开关控制，
-    #       因评估应反映可交易的真实表现）
-    # False: 训练样本保留开盘涨停样本，仅评估阶段过滤
+    # T+1开盘涨停过滤开关（评估阶段始终排除，不受此开关控制）
+    # True: 训练集排除这些样本
+    # False: 训练集保留这些样本，仅评估阶段过滤
     FILTER_LIMIT_UP_OPEN = False
 
-    # 正负样本比例配置
-    # 每个 batch 中正样本的占比，用于应对正负样本极度不平衡（正样本约 3-5%）
-    # 设为 0.25 即每 batch 中 25% 正样本 + 75% 负样本，通过上采样正样本实现类别平衡
+    # 每个 batch 中正样本的占比，用于缓解正样本稀少的问题
+    # 设为 0.25 即每 batch 中 25% 正样本 + 75% 负样本
     POSITIVE_RATIO = 0.25
 
     # 采样策略配置
@@ -377,47 +374,51 @@ def generate_label(day1_change, day2_change, day3_change):
         day2_change: Day2 涨跌幅，范围约 [-0.10, 0.10]
         day3_change: Day3 涨跌幅，范围约 [-0.10, 0.10]
     派生变量（根据需要自行计算）：
-    - cum_2day = day1_change + day2_change（Day1+Day2 累计涨跌幅）
-    - cum_3day = day1_change + day2_change + day3_change（三天累计涨跌幅）
+    - sum_2day = day1_change + day2_change（涨跌幅简单相加；各日分母不同，不是收益）
+    - sum_3day = day1_change + day2_change + day3_change（同上）
+    - cum_return = (1+Day1)(1+Day2)(1+Day3)-1（三日复利收益，即 T+1 开盘买入的实际收益）
     - max_day = max(day1_change, day2_change, day3_change)（最大涨跌幅）
     - min_day = min(day1_change, day2_change, day3_change)（最小涨跌幅）
 
     ========== 规则说明 ==========
     当前实现使用五条件规则，满足任一即返回1（强势信号）。
-    规则中的「累计」均指 cum_3day（Day1+Day2+Day3 三天累计）：
-    1. 单日爆发：Day1≥5% 且 累计≥3%
-    2. 双日接力：Day1+Day2≥6% 且 Day1,Day2>1% 且 累计≥3%
-    3. 稳健上涨：Day1,Day2,Day3≥1% 且 累计≥6%
-    4. 爆发后延续：任意一天≥8% 且 累计≥6% 且 Day1≥-2%
-    5. 累计达标：3天累计≥8% 且 Day1≥-2%    
+    收益门槛一律用 cum_return（复利收益）
+    sum_2day / sum_3day 是跨分母的简单相加，仅用于形态强度判断
+    1. 单日爆发：Day1≥5% 且 复利收益≥6.5%
+    2. 双日接力：sum_2day≥6% 且 Day1,Day2>1% 且 复利收益≥6.5%
+    3. 稳健上涨：Day1,Day2,Day3≥1% 且 sum_3day≥6%（三天同为正时复利≥加法，门槛比「复利≥6%」更严）
+    4. 爆发后延续：任意一天≥8% 且 复利收益≥6.5% 且 Day1≥-2%
+    5. 累计达标：3天复利收益≥8% 且 Day1≥-2%
 
     Returns:
         int: 1 表示强势信号（正样本），0 表示无信号（负样本）
     """
     # ========== 派生变量计算 ==========
-    cum_2day = day1_change + day2_change
-    cum_3day = day1_change + day2_change + day3_change
+    sum_2day = day1_change + day2_change
+    sum_3day = day1_change + day2_change + day3_change
+    cum_return = (1 + day1_change) * (1 + day2_change) * (1 + day3_change) - 1
     max_day = max(day1_change, day2_change, day3_change)
 
     # ========== 五条件规则（默认实现，可完全自定义）==========
-    # 规则1：单日爆发 + 累计兜底
-    if day1_change >= 0.05 and cum_3day >= 0.03:
+    # 规则1：单日爆发 + 复利收益兜底
+    if day1_change >= 0.05 and cum_return >= 0.065:
         return 1
 
-    # 规则2：双日接力 + 累计兜底
-    if cum_2day >= 0.06 and day1_change > 0.01 and day2_change > 0.01 and cum_3day >= 0.03:
+    # 规则2：双日接力 + 复利收益兜底
+    if sum_2day >= 0.06 and day1_change > 0.01 and day2_change > 0.01 \
+            and cum_return >= 0.065:
         return 1
 
-    # 规则3：稳健上涨（天然安全）
-    if day1_change >= 0.01 and day2_change >= 0.01 and day3_change >= 0.01 and cum_3day >= 0.06:
+    # 规则3：稳健上涨（三天同为正，加法门槛只会比复利更严）
+    if day1_change >= 0.01 and day2_change >= 0.01 and day3_change >= 0.01 and sum_3day >= 0.06:
         return 1
 
-    # 规则4：爆发后延续 + Day1保护
-    if max_day >= 0.08 and cum_3day >= 0.06 and day1_change >= -0.02:
+    # 规则4：爆发后延续 + 复利收益兜底 + Day1保护
+    if max_day >= 0.08 and cum_return >= 0.065 and day1_change >= -0.02:
         return 1
 
-    # 规则5：累计达标 + Day1保护
-    if cum_3day >= 0.08 and day1_change >= -0.02:
+    # 规则5：复利达标 + Day1保护
+    if cum_return >= 0.08 and day1_change >= -0.02:
         return 1
 
     return 0
@@ -434,15 +435,17 @@ def _generate_label_batch(day1_change, day2_change, day3_change):
     day1 = np.asarray(day1_change)
     day2 = np.asarray(day2_change)
     day3 = np.asarray(day3_change)
-    cum_2day = day1 + day2
-    cum_3day = day1 + day2 + day3          # 左结合，与标量版求值顺序一致
+    sum_2day = day1 + day2
+    sum_3day = day1 + day2 + day3           # 左结合，与标量版求值顺序一致
+    cum_return = ((1 + day1) * (1 + day2)) * (1 + day3) - 1   # 左结合，同标量版
     max_day = np.maximum(np.maximum(day1, day2), day3)
     cond = (
-        ((day1 >= 0.05) & (cum_3day >= 0.03))
-        | ((cum_2day >= 0.06) & (day1 > 0.01) & (day2 > 0.01) & (cum_3day >= 0.03))
-        | ((day1 >= 0.01) & (day2 >= 0.01) & (day3 >= 0.01) & (cum_3day >= 0.06))
-        | ((max_day >= 0.08) & (cum_3day >= 0.06) & (day1 >= -0.02))
-        | ((cum_3day >= 0.08) & (day1 >= -0.02))
+        ((day1 >= 0.05) & (cum_return >= 0.065))
+        | ((sum_2day >= 0.06) & (day1 > 0.01) & (day2 > 0.01)
+           & (cum_return >= 0.065))
+        | ((day1 >= 0.01) & (day2 >= 0.01) & (day3 >= 0.01) & (sum_3day >= 0.06))
+        | ((max_day >= 0.08) & (cum_return >= 0.065) & (day1 >= -0.02))
+        | ((cum_return >= 0.08) & (day1 >= -0.02))
     )
     return cond.astype(np.float32)
 
@@ -490,7 +493,9 @@ def calculate_returns(t1_open, t1_close, t2_open=None, t2_close=None, t3_close=N
     Returns:
         tuple: (cumulative_return, daily_returns)
             - cumulative_return: 累计收益率（考虑止损，调用方应优先使用此值）
-            - daily_returns: 每日收益率列表，注意：触发止损时长度可能小于3
+            - daily_returns: 逐日盯市收益（收盘口径、同以 t1_open 为分母），
+              触发止损时长度可能小于3；执行价格与收盘价的差异只体现在
+              cumulative_return 里，不写进这里，避免把"卖出价"当成某一天的盯市价
     """
     # Day1 收益率（日内）
     day1_return = (t1_close - t1_open) / t1_open
@@ -502,9 +507,8 @@ def calculate_returns(t1_open, t1_close, t2_open=None, t2_close=None, t3_close=N
     if day1_change is not None and day1_change <= -0.03:
         if t2_open is not None:
             # 第二天开盘卖: 收益 = (t2_open - t1_open) / t1_open
-            # 更新 daily_returns[0] 为实际收益（第二天开盘卖）
+            # daily_returns 仍只记 T+1 收盘的盯市值；执行价差在 cumulative_return
             actual_return = (t2_open - t1_open) / t1_open
-            daily_returns = [actual_return]
             return actual_return, daily_returns
         # 如果没有 t2_open，用 Day1 收益作为近似
         return day1_return, daily_returns
@@ -599,8 +603,7 @@ def _calculate_returns_batch(t1_open, t1_close, t2_open, t2_close, t3_close,
         cumulative[full3] = three_day[full3]
 
         daily = np.zeros((n, 3), dtype=np.float64)
-        daily[:, 0] = day1_return
-        daily[stop1_exec, 0] = ret_stop1[stop1_exec]
+        daily[:, 0] = day1_return                    # 盯市口径：止损1 也不写成执行价
         daily[m2, 1] = day2_return[m2]
         daily[full3, 2] = day3_return[full3]
 
