@@ -456,7 +456,7 @@ def _format_date(yyyymmdd):
 def _json_default(o):
     """json.dump 的 default 钩子：把 numpy 标量/数组转成原生 Python 类型，
     避免 'Object of type float32 is not JSON serializable'（meta 里的
-    avg_realistic_return / cumulative_return 等可能是 np.float32/float64）。"""
+    avg_realistic_return / portfolio_stats 等可能是 np.float32/float64）。"""
     if isinstance(o, np.integer):
         return int(o)
     if isinstance(o, np.floating):
@@ -492,23 +492,27 @@ def build_daily_kept(realistic_stats, day_to_date):
     return kept
 
 
-def write_daily_json(kept, meta, run_dir):
+def write_daily_json(kept, meta, run_dir, portfolio=None):
     """
     将过滤后的每日统计写入指定 run 目录下的 JSON。
 
     JSON 结构（自设计）：
         {
-          "meta": { 模型名、起止日期、阈值、平均/累计收益、生成时间, ... },
+          "meta": { 模型名、起止日期、阈值、平均实战收益率、资金模拟总收益率、生成时间, ... },
           "daily": [ {"date": "2026-01-06", "yyyymmdd": 20260106,
-                      "return_pct": 0.9, "count": 4}, ... ]
+                      "return_pct": 0.9, "count": 4}, ... ],
+          "portfolio": [ {"date": "2026-01-07", "yyyymmdd": 20260107,
+                          "value": 1.0023}, ... ]
         }
-    每条 daily 记录即"每日统计"中的第二位数（当日收益率%），并附带年月日。
+    daily 的每条是「该批选股持有到 T+3 的收益%」（含止损），不是当日盈亏；
+    portfolio 是逐日盯市的资金模拟净值（初始=1），累计收益只能由它派生。
 
     Args:
         kept: [(yyyymmdd, count, return), ...]
         meta: meta dict
         run_dir: 所选模型所在的 run 目录，daily_stats 与该模型其他产物
                  （<模型名>_classification.png 等）落在同一目录。
+        portfolio: [{"date", "yyyymmdd", "value"}, ...] 资金模拟净值曲线
     """
     os.makedirs(run_dir, exist_ok=True)
     daily = [
@@ -520,7 +524,8 @@ def write_daily_json(kept, meta, run_dir):
         }
         for (d, c, r) in kept
     ]
-    payload = {"meta": meta, "daily": daily}
+    payload = {"meta": meta, "daily": daily,
+               "portfolio": portfolio if portfolio is not None else []}
 
     fname = f"daily_stats_{meta.get('generated_tag', 'run')}.json"
     path = os.path.join(run_dir, fname)
@@ -743,6 +748,23 @@ def run_evaluation(model, test_stock_info, device, feature_normalizer=None,
         daily_kept = build_daily_kept(stats['realistic_stats'], day_to_date)
     stats['daily_kept'] = daily_kept  # 供 main() 写入 run 目录 JSON
 
+    # 资金模拟净值曲线：day_index 与 daily_kept 共用同一份日历映射。
+    # 模拟的事件日最多到「末预测日+2」，库尾不足时个别日子映射不到日期，
+    # 这些点不画（meta 里的总收益/回撤仍按完整模拟计算）。
+    portfolio_curve = []
+    ps = stats.get('portfolio_stats')       # None=该次评估未启用模拟；dict 里 total_days 可能为 0（无成交）
+    if ps is not None:
+        for row in ps['daily_portfolio_values']:
+            day = day_to_date.get(int(row['day']))
+            if day is None:
+                continue
+            portfolio_curve.append({
+                'date': _format_date(day),
+                'yyyymmdd': int(day),
+                'value': round(float(row['portfolio_value']), 6),
+            })
+    stats['portfolio_curve'] = portfolio_curve
+
     # 打印评估结果（与 train.py 格式一致）
     print()
     if mc_dropout:
@@ -801,7 +823,7 @@ def run_evaluation(model, test_stock_info, device, feature_normalizer=None,
             print(f"│  总交易笔数: {ps['trade_count']}笔（买入{ps['buy_count']}, 卖出{ps['sell_count']}）")
             print(f"│  最终资金: {ps['final_value']:.4f}")
             print(f"│  总收益率: {ps['total_return_pct']:+.2f}%")
-            print(f"│  最大回撤: {ps['max_drawdown']*100:.2f}%")
+            print(f"│  最大回撤: {ps['max_drawdown_pct']:.2f}%")
             
             dt = ps['daily_trades']
             print(f"│")
@@ -1238,6 +1260,8 @@ def main():
     daily_kept = stats.get('daily_kept') or []
     if daily_kept and stats.get('realistic_stats') is not None:
         rs = stats['realistic_stats']
+        ps = stats.get('portfolio_stats')   # None=未启用；dict 里 total_days 可能为 0（无成交）
+        has_port = ps is not None and ps['total_days'] > 0
         now = datetime.now()
         meta = {
             'model': selected_file,
@@ -1251,11 +1275,18 @@ def main():
             'end_date': _format_date(daily_kept[-1][0]),
             'total_days': len(daily_kept),
             'avg_return_pct': round(rs['avg_realistic_return'] * 100, 4),
-            'cumulative_return_pct': round(rs['cumulative_return'] * 100, 4),
+            # 累计收益与回撤只能取乘性的资金模拟结果；每日值只是「该批选股持有到 T+3 的
+            # 收益均值」，相加或连乘都不构成资金曲线。回撤是正数幅度（百分比）。
+            # portfolio_days 为 None 表示该次评估没启用模拟（0 表示启用但无成交），
+            # 看板据此区分"旧产物/未启用"与"跑了但没有成交"。
+            'portfolio_days': ps['total_days'] if ps is not None else None,
+            'portfolio_total_return_pct': round(ps['total_return_pct'], 4) if has_port else None,
+            'portfolio_max_drawdown_pct': round(ps['max_drawdown_pct'], 4) if has_port else None,
             'generated_at': now.strftime('%Y-%m-%d %H:%M:%S'),
             'generated_tag': now.strftime('%Y%m%d_%H%M%S'),
         }
-        json_path = write_daily_json(daily_kept, meta, run_dir=run_dir)
+        json_path = write_daily_json(daily_kept, meta, run_dir=run_dir,
+                                     portfolio=stats.get('portfolio_curve') or [])
         print(f"\n  📄 每日统计已导出: {json_path}")
         print(f"     可视化: python src/visualize_daily.py \"{json_path}\"")
     else:

@@ -693,6 +693,9 @@ def calculate_realistic_return(all_preds, all_returns, all_day_indices, top_perc
     支持两种模式:
     1. 全局阈值模式（top_n_per_day=None）: 按全局Top%确定阈值，每天选超过阈值的股票
     2. 每日Top N模式（top_n_per_day指定）: 每天选预测分数最高的前N只股票
+
+    每日值是「当天入选的那批股票持有到 T+3 的收益均值」，不是当日盈亏；
+    资金曲线与累计收益由 calculate_portfolio_simulation 负责，本函数不产累计值。
     """
     # 必须是 ndarray：调用方给的 day_indices 是 Python list，按天循环里
     # `list == day` 会走 numpy 广播，每次都要把百万元素的列表重新转成数组。
@@ -703,7 +706,7 @@ def calculate_realistic_return(all_preds, all_returns, all_day_indices, top_perc
     unique_days = np.sort(unique_days)
     
     daily_stats = []
-    daily_returns = []
+    daily_mean_returns = []
     
     if top_n_per_day is not None:
         for day in unique_days:
@@ -722,7 +725,7 @@ def calculate_realistic_return(all_preds, all_returns, all_day_indices, top_perc
             top_local_indices = sorted_local_indices[:select_count]
             
             day_return = np.mean(day_returns[top_local_indices])
-            daily_returns.append(day_return)
+            daily_mean_returns.append(day_return)
             daily_stats.append((select_count, day_return))
         
         threshold = None
@@ -749,17 +752,15 @@ def calculate_realistic_return(all_preds, all_returns, all_day_indices, top_perc
                 else:
                     selected_indices = day_indices
                 day_return = np.mean(all_returns[selected_indices])
-                daily_returns.append(day_return)
+                daily_mean_returns.append(day_return)
                 daily_stats.append((count, day_return))
             else:
                 daily_stats.append((0, 0.0))
     
-    if len(daily_returns) > 0:
-        avg_realistic_return = np.mean(daily_returns)
-        cumulative_return = np.sum(daily_returns)
+    if len(daily_mean_returns) > 0:
+        avg_realistic_return = np.mean(daily_mean_returns)
     else:
         avg_realistic_return = 0.0
-        cumulative_return = 0.0
     
     return {
         'threshold': threshold,
@@ -767,8 +768,7 @@ def calculate_realistic_return(all_preds, all_returns, all_day_indices, top_perc
         # daily_stats 的第 i 项对应 unique_days[i]（按升序排列的预测日 day_index）
         # 供 run.py 将每个交易日映射回日历日期、并按 --begin 过滤
         'day_indices': unique_days.tolist(),
-        'cumulative_return': cumulative_return,
-        'valid_days': len(daily_returns),
+        'valid_days': len(daily_mean_returns),
         'avg_realistic_return': avg_realistic_return,
         'mode': 'top_n_per_day' if top_n_per_day else 'global_threshold'
     }
@@ -790,6 +790,9 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
     - len=1: Day1大跌止损 → 次日开盘卖出
     - len=2: 累计亏损/弱势止损 → 次日收盘卖出
     - len=3: 正常持有满3天 → 第3天收盘卖出
+
+    日终净值按收盘价逐日盯市：daily_returns 的三段收益同以 t1_open 为分母，
+    前 k 段之和就是持仓到第 k 天收盘的累计收益；卖出日的执行价差在卖出时进现金。
     """
     # 同 calculate_realistic_return：list 会在按天循环里被反复重转成数组
     all_day_indices = np.asarray(all_day_indices)
@@ -860,6 +863,10 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
                 'sell_day': sell_day,
                 'sell_type': sell_type,
                 'return': all_cumulative_returns[idx],
+                # 逐日盯市路径（收盘口径、同以 t1_open 为分母）的前缀和；卖出价差只体现在 return。
+                # 存前缀和而不是原始 daily：盯市取第 k 天用 daily_cum[k-1]，
+                # 持有天数与路径长度一旦对不上会直接 IndexError，而不是切出个短序列静默少算。
+                'daily_cum': np.cumsum(dr) if dr_len > 0 else np.empty(0),
             })
     
     if not all_trade_info:
@@ -871,7 +878,7 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
             'trade_count': 0,
             'daily_portfolio_values': [],
             'daily_trades': [],
-            'max_drawdown': 0.0,
+            'max_drawdown_pct': 0.0,
         }
     
     recommendation_map = {}
@@ -931,6 +938,8 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
                 holdings.append({
                     'amount': amount_per_stock,
                     'return': t['return'],
+                    'daily_cum': t['daily_cum'],
+                    'buy_day': current_day,
                     'sell_day': t['sell_day'],
                     'sell_type': t['sell_type'],
                 })
@@ -969,7 +978,12 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
         pending_cash += close_sell_released
 
         # === Phase 5: 日终快照 ===
-        holdings_value = sum(h['amount'] * (1.0 + h['return']) for h in holdings)
+        # 盯市：一笔持仓在买入后的第 k 个交易日（买入日 k=1），价值 = amount×(1+前 k 个收盘收益之和)。
+        # daily_cum 是这三段收盘收益（同以 t1_open 为分母）的前缀和，直接取第 k 项；
+        # 卖出日的执行价差在卖出时进现金，不参与日终盯市。
+        holdings_value = sum(
+            h['amount'] * (1.0 + float(h['daily_cum'][current_day - h['buy_day']]))
+            for h in holdings)
         portfolio_value = cash + pending_cash + holdings_value
 
         daily_portfolio_values.append({
@@ -1009,20 +1023,25 @@ def calculate_portfolio_simulation(all_preds, all_cumulative_returns, all_daily_
         'sell_count': total_sell_count,
         'daily_portfolio_values': daily_portfolio_values,
         'daily_trades': daily_trades,
-        'max_drawdown': _calculate_max_drawdown(daily_portfolio_values),
+        'max_drawdown_pct': _calculate_max_drawdown_pct(daily_portfolio_values),
     }
 
 
-def _calculate_max_drawdown(daily_portfolio_values):
+def _calculate_max_drawdown_pct(daily_portfolio_values):
+    """最大回撤幅度（占峰值百分比，正数）。
+
+    峰值从初始资金 1 起算：首个交易日之前的那段也算在峰值里，
+    否则第一个交易日就下跌的开局会被漏掉。
+    """
     if not daily_portfolio_values:
         return 0.0
-    peak = daily_portfolio_values[0]['portfolio_value']
+    peak = 1.0                      # 初始资金=1；首个交易日之前的峰值必须计入
     max_dd = 0.0
     for d in daily_portfolio_values:
         pv = d['portfolio_value']
         if pv > peak:
             peak = pv
-        dd = (peak - pv) / peak
+        dd = (peak - pv) / peak * 100
         if dd > max_dd:
             max_dd = dd
     return max_dd

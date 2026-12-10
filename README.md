@@ -170,7 +170,7 @@ python src/visualize_daily.py                 # 自动取 out/ 各 run 目录下
 python src/visualize_daily.py out/<label>/xxx.json --open     # 指定文件并浏览器打开
 ```
 
-读取每日统计 JSON 生成 HTML 看板，直观展示回测期间每个交易日的选股数量与收益率。
+读取每日统计 JSON 生成 HTML 看板：逐批选股收益（每批持有到 T+3 的收益均值，含止损）、资金模拟净值曲线与回撤。逐批收益每批独立，不能相加或连乘成累计；累计收益只来自逐日买卖模拟的盯市净值（`portfolio`，从预测日次日的买入日起算）。`meta.portfolio_max_drawdown_pct` 是占峰值百分比的正数幅度；点为 `null` 表示该次评估未启用模拟。
 
 ## 模型文件名格式说明示例
 

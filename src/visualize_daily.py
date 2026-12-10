@@ -29,6 +29,7 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
 #   （参见重构 market_index 的同款注释）。
 _SAFE_DATA_TOKEN = '__SAFE_DAILY_DATA_JSON__'
 _SAFE_META_TOKEN = '__SAFE_DAILY_META_JSON__'
+_SAFE_PORTFOLIO_TOKEN = '__SAFE_DAILY_PORTFOLIO_JSON__'
 
 # ── 前端 JS 模板占位符 ──
 #   生成时把 src/static/visualize_daily.js 的内容整体内联到 HTML，
@@ -91,12 +92,13 @@ HTML_TEMPLATE = r'''<!DOCTYPE html>
         .chart-section{background:var(--card-bg); border:1px solid var(--border); border-radius:14px; padding:20px 18px 14px; margin-bottom:20px;}
         .chart-section .section-title{font-size:.95rem; font-weight:600; letter-spacing:.6px; margin-bottom:10px; color:#e6edf3; display:flex; align-items:center; gap:8px; flex-wrap:wrap;}
         .chart-section .section-title .badge{font-size:.7rem; background:#1f6feb22; color:var(--blue); padding:3px 10px; border-radius:20px; font-weight:500;}
-        .chart-section .section-title .fix{font-size:.68rem; background:#f0883e22; color:var(--orange); padding:3px 10px; border-radius:20px;}
         .chart-wrapper{position:relative; width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch;}
         .chart-wrapper.scrollable canvas{min-width:1600px; height:380px;}
         .chart-wrapper.fixed canvas{width:100%; height:380px;}
         .chart-wrapper::-webkit-scrollbar{height:6px;}
         .chart-wrapper::-webkit-scrollbar-thumb{background:#30363d; border-radius:3px;}
+        .empty-chart{padding:28px 18px; text-align:center; color:var(--text-secondary);
+            font-size:.82rem; line-height:1.7; border:1px dashed var(--border); border-radius:10px;}
         .legend-hint{font-size:.72rem; color:var(--text-secondary); margin-top:8px; display:flex; flex-wrap:wrap; gap:16px; align-items:center;}
         .legend-hint span{display:inline-flex; align-items:center; gap:5px;}
         .footer-note{text-align:center; font-size:.75rem; color:var(--text-secondary); padding:16px 0; letter-spacing:.5px;}
@@ -112,35 +114,34 @@ HTML_TEMPLATE = r'''<!DOCTYPE html>
     <div class="container">
         <div class="header">
             <h1>📊 模型赚钱效应分析</h1>
-            <p class="subtitle">逐日选股收益率 · 累计收益曲线 · 回撤（已修正）</p>
+            <p class="subtitle">逐批选股收益 · 资金模拟净值 · 回撤</p>
             <p class="meta-line" id="metaLine"></p>
         </div>
 
         <div class="stats-grid" id="statsGrid"></div>
 
         <div class="chart-section">
-            <div class="section-title">📈 逐日选股收益率 <span class="badge">每日盈亏%</span></div>
+            <div class="section-title">📈 逐批选股收益 <span class="badge">该批持有到 T+3（含止损）</span></div>
             <div class="chart-wrapper scrollable"><canvas id="chartReturns"></canvas></div>
             <div class="legend-hint">
-                <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#3fb950;"></span> 盈利日</span>
-                <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#f85149;"></span> 亏损日</span>
-                <span style="color:#d29922;">━</span> 10日移动平均
+                <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#3fb950;"></span> 盈利批</span>
+                <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#f85149;"></span> 亏损批</span>
+                <span style="color:#d29922;">━</span> 10批移动平均
                 <span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#f0883e;"></span> 选股数不足（count &lt; 上限）</span>
             </div>
         </div>
 
         <div class="chart-section">
-            <div class="section-title">💰 累计收益率曲线 <span class="badge">赚钱效应</span></div>
+            <div class="section-title">💰 资金模拟净值 <span class="badge">逐日盯市</span></div>
             <div class="chart-wrapper fixed"><canvas id="chartCumulative"></canvas></div>
             <div class="legend-hint">
-                <span style="color:#3fb950;">━</span> 复利累计（等权组合）
-                <span style="color:#58a6ff;">━</span> 算术累加（后端口径）
+                <span style="color:#3fb950;">━</span> 资金模拟累计收益（初始净值=1）
                 <span style="color:#8b949e;">--</span> 零轴
             </div>
         </div>
 
         <div class="chart-section">
-            <div class="section-title">📉 回撤分析 <span class="fix">基于复利资金曲线（已修正原文件 bug）</span></div>
+            <div class="section-title">📉 回撤分析 <span class="badge">基于资金模拟净值</span></div>
             <div class="chart-wrapper fixed"><canvas id="chartDrawdown"></canvas></div>
             <div class="legend-hint">
                 <span style="color:#f85149;">━</span> 当前回撤
@@ -149,16 +150,17 @@ HTML_TEMPLATE = r'''<!DOCTYPE html>
         </div>
 
         <div class="footer-note">
-            💡 复利曲线 = 每日等权持有选中股票的净值复利（不含持仓上限/T+1 等资金管理约束，与逐日交易明细口径不同） | 共 <strong id="totalDaysFoot">--</strong> 个有效交易日
+            💡 逐批选股收益 = 该批股票 T+1 开盘买入、按止损规则卖出后的收益均值（每批独立，不能相加或连乘成累计） | 资金曲线 = 逐日买卖模拟的盯市净值（含最大持仓/每日买入上限），按买入日（预测日次日）起算，与逐批图的预测日不是同一条日期轴 | 共 <strong id="totalDaysFoot">--</strong> 个有效交易日
         </div>
     </div>
 
-    <!-- 节点顺序约束：两个 <script type="application/json"> 数据节点必须在 JS 模板之前。
-         模板 IIFE 在脚本解析阶段同步执行，立即 document.getElementById('daily-data' / 'daily-meta')
-         读取数据节点；颠倒顺序会让 IIFE 拿到 null、fallback 为空数组 / {}，图表与 meta 行静默失效。
+    <!-- 节点顺序约束：三个 <script type="application/json"> 数据节点必须在 JS 模板之前。
+         模板 IIFE 在脚本解析阶段同步执行，立即读取 daily-data / daily-meta / daily-portfolio；
+         颠倒顺序会让 IIFE 拿到 null、fallback 为空数组 / {}，图表与 meta 行静默失效。
          调换顺序前请同步修改 src/static/visualize_daily.js 的读取时机（包一层 DOMContentLoaded）。 -->
     <script type="application/json" id="daily-data">''' + _SAFE_DATA_TOKEN + r'''</script>
     <script type="application/json" id="daily-meta">''' + _SAFE_META_TOKEN + r'''</script>
+    <script type="application/json" id="daily-portfolio">''' + _SAFE_PORTFOLIO_TOKEN + r'''</script>
     <script>''' + _JS_TEMPLATE_TOKEN + r'''</script>
 </body>
 </html>
@@ -199,15 +201,18 @@ def _load_js_template():
 def render_html(payload):
     data = payload.get('daily', [])
     meta = payload.get('meta', {})
+    portfolio = payload.get('portfolio', [])
 
     safe_data = _escape_script_payload(json.dumps(data, ensure_ascii=False))
     safe_meta = _escape_script_payload(json.dumps(meta, ensure_ascii=False))
+    safe_portfolio = _escape_script_payload(json.dumps(portfolio, ensure_ascii=False))
     safe_js = _escape_script_payload(_load_js_template())
 
     return (HTML_TEMPLATE
             .replace(_JS_TEMPLATE_TOKEN, safe_js)
             .replace(_SAFE_DATA_TOKEN, safe_data)
-            .replace(_SAFE_META_TOKEN, safe_meta))
+            .replace(_SAFE_META_TOKEN, safe_meta)
+            .replace(_SAFE_PORTFOLIO_TOKEN, safe_portfolio))
 
 
 def main():
