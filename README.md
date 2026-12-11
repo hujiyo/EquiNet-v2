@@ -1,5 +1,7 @@
 <div align="center">
 
+> 本仓库已归档 https://github.com/hujiyo/EquiNet
+
 # EquiNet
 
 ![Python](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white) ![PyTorch](https://img.shields.io/badge/PyTorch-2.14.1-EE4C2C?logo=pytorch&logoColor=white) ![CUDA](https://img.shields.io/badge/CUDA-12.6-76B900?logo=nvidia&logoColor=white) ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?logo=scikitlearn&logoColor=white) ![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white) ![Data Source](https://img.shields.io/badge/Data%20Source-Baostock%20%2F%20AKShare-F9A03C) ![License](https://img.shields.io/badge/License-Apache_2.0-blue?logo=apache&logoColor=white)
